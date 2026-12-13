@@ -1,9 +1,9 @@
 # luminol
 
-luminol is a small, honest SIEM pipeline. It reads network traffic, extracts events, runs detection
-rules over them, and stores the results in a log that cannot be quietly edited afterwards. The name
-comes from the chemical that reveals traces at a crime scene: the goal is to reveal traces in
-network traffic and to make sure nobody can wipe them later.
+luminol is a small SIEM pipeline written in Rust. It is designed to read network traffic, extract
+events, run detection rules over them, and store the results in a log that cannot be quietly edited
+afterwards. The name comes from the chemical that reveals traces at a crime scene: the goal is to
+reveal traces in network traffic and to make sure nobody can wipe them later.
 
 Pipeline: **capture → parse → detect → store (tamper-evident) → query (MCP)**.
 
@@ -11,20 +11,23 @@ Pipeline: **capture → parse → detect → store (tamper-evident) → query (M
 > and flows. Events, detection rules, the tamper-evident store and the MCP server do not exist yet.
 > See [What works today](#what-works-today) and [Milestones](#milestones).
 
-## What makes it different
+## What it is designed to do
 
-1. **Tamper-evident storage.** Every event is appended to a hash-chained log, and each batch is
-   signed with a hybrid signature: ECDSA (secp256k1, SHA-256) together with ML-DSA-65. An offline
-   verifier proves that nothing was deleted or edited. Attackers erase logs
+None of the three is built yet; the milestones say when each lands.
+
+1. **Tamper-evident storage.** Every event will be appended to a hash-chained log, and each batch
+   will be signed with a hybrid signature: ECDSA (secp256k1, SHA-256) together with ML-DSA-65. An
+   offline verifier will detect edited, deleted or reordered events; what it cannot detect, such
+   as a log cut short, is listed in [THREAT_MODEL.md](THREAT_MODEL.md). Attackers erase logs
    ([MITRE ATT&CK T1070](https://attack.mitre.org/techniques/T1070/)); the log should notice.
 2. **Post-quantum readiness map.** The TLS 1.3 ClientHello and ServerHello are readable without
-   decrypting anything. luminol records which key exchange each connection negotiates and flags
-   classical-only connections as exposed to "harvest now, decrypt later". Hybrid groups such as
-   X25519MLKEM768 count as post-quantum ready.
+   decrypting anything. luminol will record which key exchange each connection negotiates and
+   flag classical-only connections as exposed to "harvest now, decrypt later". Hybrid groups such
+   as X25519MLKEM768 will count as post-quantum ready.
 3. **An MCP server hardened against log poisoning.** Log fields hold attacker-controlled text: DNS
-   names, SNI, user agents. The MCP server is read-only, returns structured data, marks every
-   log-derived string as untrusted, and is tested with poisoned logs that try to inject
-   instructions.
+   names, SNI, user agents. The MCP server will be read-only, will return structured data, will
+   mark every log-derived string as untrusted, and will be tested with poisoned logs that try to
+   inject instructions.
 
 ## Legal capture only
 
@@ -64,7 +67,8 @@ How the counts are defined:
 - A packet is **unsupported** when it is well formed but carries something luminol does not
   decode yet: an unknown EtherType, an IP protocol other than TCP, UDP, ICMP or IGMP, or an IP
   fragment. A packet is never both malformed and unsupported.
-- If the file ends inside a record, luminol prints a warning and reports the records before it.
+- If the file ends inside a record, or holds a record too large to read, luminol prints a
+  warning, reports the records before it and stops there.
 
 The two captures in `tests/fixtures/` are hand-made by the test suite, which also checks that the
 committed files match what it generates. They contain no real traffic.
@@ -76,7 +80,8 @@ What does not work yet:
 - **Link types other than Ethernet** are rejected, including Linux cooked captures
   (`tcpdump -i any`).
 - Flows have no timeouts and no TCP state tracking: a reused address and port pair counts as the
-  same flow. One key per flow is kept in memory.
+  same flow. Memory for the flow table is not capped yet (see
+  [THREAT_MODEL.md](THREAT_MODEL.md)).
 - IP fragments are counted as IPv4 or IPv6 and as unsupported; they are not reassembled.
 - No events are produced and no detection rules run.
 
