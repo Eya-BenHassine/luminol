@@ -25,6 +25,7 @@ indexing_slicing = "deny"
 luminol-core = { path = "crates/luminol-core" }
 luminol-parse = { path = "crates/luminol-parse" }
 luminol-detect = { path = "crates/luminol-detect" }
+luminol-store = { path = "crates/luminol-store" }
 
 clap = { version = "4.6", features = ["derive"] }
 etherparse = "0.21"
@@ -38,6 +39,8 @@ serde = { version = "1.0", features = ["derive"] }
 # Rule files are only read, so the serializer is left out.
 serde-saphyr = { version = "3.0", default-features = false, features = ["deserialize"] }
 serde_json = "1.0"
+# Hashes the records of a store.
+sha2 = "0.11"
 thiserror = "2.0"
 # Only the calendar arithmetic is used, so no feature is enabled.
 time = { version = "0.3", default-features = false }
