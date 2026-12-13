@@ -29,6 +29,8 @@ luminol-store = { path = "crates/luminol-store" }
 
 clap = { version = "4.6", features = ["derive"] }
 etherparse = "0.21"
+# The random id of a new store.
+getrandom = "0.4"
 # Tests only: snapshots of reports. Colours are left out.
 insta = { version = "1.49", default-features = false }
 pcap-file = "3.0"
@@ -41,6 +43,8 @@ serde-saphyr = { version = "3.0", default-features = false, features = ["deseria
 serde_json = "1.0"
 # Hashes the records of a store.
 sha2 = "0.11"
+# Tests only: stores written to a temporary directory.
+tempfile = "3.27"
 thiserror = "2.0"
 # Only the calendar arithmetic is used, so no feature is enabled.
 time = { version = "0.3", default-features = false }
