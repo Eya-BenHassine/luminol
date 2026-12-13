@@ -20,6 +20,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 etherparse.workspace = true
+insta.workspace = true
 luminol-parse.workspace = true
 pcap-file.workspace = true
 proptest.workspace = true

@@ -9,14 +9,14 @@ Pipeline: **capture → parse → detect → store (tamper-evident) → query (M
 
 > **Status: early work in progress.** luminol can read a capture file, count its packets,
 > protocols and flows, report the DNS messages, TCP connections and TLS hellos in it as events,
-> and run three detection rules over them. The tamper-evident store and the MCP server do not
-> exist yet.
+> run three detection rules over them and report the post-quantum readiness of each TLS server.
+> The tamper-evident store and the MCP server do not exist yet.
 > See [What works today](#what-works-today) and [Milestones](#milestones).
 
 ## What it is designed to do
 
-None of the three is built yet; the milestones say when each lands. For the second, luminol
-already reads the hellos (see [Events](#events)); the map itself is not drawn yet.
+The first and third are not built yet; the milestones say when each lands. The second exists
+as a per-server report (see [Post-quantum readiness](#post-quantum-readiness)).
 
 1. **Tamper-evident storage.** Every event will be appended to a hash-chained log, and each batch
    will be signed with a hybrid signature: ECDSA (secp256k1, SHA-256) together with ML-DSA-65. An
@@ -86,7 +86,8 @@ How the counts are defined:
 ### Events
 
 `luminol events` prints what it found in the capture as JSON, one object per line: DNS messages,
-TCP connections and TLS hellos, then the alerts of the detection rules (see [Rules](#rules)).
+TCP connections and TLS hellos, then the alerts of the detection rules (see [Rules](#rules)) and
+the post-quantum readiness of each TLS server.
 
 ```console
 $ cargo run -p luminol-cli -- events tests/fixtures/tcp_handshake_and_dns.pcap
@@ -193,8 +194,8 @@ checks that the committed files match what it generates. They contain no real tr
 
 ### Rules
 
-Each rule is a directory under [`rules/`](rules/) holding a `rule.yml` and two captures: one that
-makes the rule fire and one just under its threshold. A rule file carries Sigma-style metadata
+Each rule is a directory under [`rules/`](rules/) holding a `rule.yml` and the captures it is
+tested on: for a detection rule, one that makes it fire and one just under its threshold. A rule file carries Sigma-style metadata
 (title, id, status, ATT&CK tags, level, false positives) and names a detector written in Rust,
 with its thresholds. It is not Sigma: luminol does not evaluate Sigma detection logic. The rules
 are built into the binary; `luminol events --rules <dir>` reads another directory instead.
@@ -204,6 +205,7 @@ are built into the binary; `luminol events --rules <dir>` reads another director
 | `port-scan` | T1046 | one source sent SYNs to at least 50 distinct (host, port) pairs within 60 s, counting only connections that were never established: no SYN-ACK came back, or a RST came before the handshake completed |
 | `ssh-connections` | T1110 | one client opened at least 10 connections to one server within 60 s, each starting with an `SSH-` banner |
 | `suspicious-dns` | T1071.004, T1568.002 | a DNS question has a label of at least 40 bytes, or of at least 20 bytes with a Shannon entropy of at least 3.8 bits per byte |
+| `pq-readiness` | T1040, a related threat, not a detection | never: it reports every TLS server instead (see below) |
 
 Alerts are written after every event, with `"kind": "alert"`:
 
@@ -227,6 +229,40 @@ $ cargo run -p luminol-cli -- events rules/port_scan/fires.pcap | tail -n 1
   not, so DNS alerts do not carry it.
 - An alert's `subject` can be a DNS name, which is attacker-controlled text, escaped like every
   name in an event.
+
+### Post-quantum readiness
+
+After the alerts, `luminol events` writes one `pq_readiness` line per TLS server (address and
+port), built from the hellos only. Each handshake falls in one category, and the server takes the
+first category, in this order, that any of its handshakes falls in:
+
+| `category` | The handshake shows |
+|---|---|
+| `pq_hybrid` | the server selected a hybrid group, such as X25519MLKEM768 |
+| `pq_only` | the server selected ML-KEM on its own |
+| `pq_hybrid_draft` | the server selected a pre-standard draft group, such as X25519Kyber768Draft00 |
+| `classical_server_declined` | the client offered a post-quantum group and the server chose a classical one |
+| `classical_client_no_pq` | the client offered no post-quantum group, so the server's readiness is unknown |
+| `unknown` | no ServerHello was seen, or a classical choice was seen without its ClientHello, or the server chose a codepoint the registry does not name |
+
+```console
+$ cargo run -p luminol-cli -- events tests/fixtures/tls13_hrr_pq.pcap | tail -n 1
+{"v":1,"seq":5,"ts":"2023-11-14T22:13:20.003000000Z","kind":"pq_readiness","rule":"pq-readiness","attack":["T1040"],"attack_note":"related threat, not a detection","server":"192.0.2.20","port":443,"names":["hrr-pq.example.com"],"category":"pq_hybrid","selected_groups":[{"id":4588,"name":"X25519MLKEM768"}],"connections":{"pq_hybrid":1}}
+```
+
+- A HelloRetryRequest is the server's choice. In this capture the client offers X25519MLKEM768
+  but sends a key share for x25519 only; the server asks for X25519MLKEM768 and the second round
+  completes with it. Reading only the first round would wrongly call the connection classical.
+- A ServerHello before TLS 1.3 names no group, and no post-quantum group is defined for those
+  versions, so it counts as a classical choice.
+- `connections` counts the handshakes per category, `names` lists up to 8 server names the
+  clients asked for (`"names_truncated": true` past that), and `selected_groups` the groups the
+  server chose. `ts` is the first handshake with the server.
+- When the flow table was full, the line carries the same `incomplete` note as flow alerts.
+- Only TLS over TCP is read: servers reached over QUIC, DTLS or STARTTLS do not appear, and a
+  server luminol saw no handshake with says nothing about its readiness.
+- `rules/pq_readiness/servers.pcap` holds one server per category; the report on it and on every
+  TLS fixture is checked against snapshots.
 
 What does not work yet:
 
@@ -253,13 +289,13 @@ What does not work yet:
   public one.
 - The limits on reassembly (16 KiB per hello, 64 MiB in all) are fixed; there is no flag for
   them yet.
-- The PQ-readiness report is not written yet, and `luminol summary` does not count alerts yet.
+- `luminol summary` does not count alerts or readiness categories yet.
 
 ## Milestones
 
 | Version | Scope | Status |
 |---|---|---|
-| v0.1 | Offline pipeline: pcap → events (DNS, TLS handshake metadata, TCP flags and flows) → four rules (port scan, SSH brute-force pattern, suspicious DNS, PQ-readiness report) → JSONL → CLI summary | in progress: pcap and pcapng reading, packet, protocol and flow counts, DNS, TCP flow and TLS hello events, and the port scan, SSH and DNS rules are done; the PQ-readiness report and the extended summary are not |
+| v0.1 | Offline pipeline: pcap → events (DNS, TLS handshake metadata, TCP flags and flows) → four rules (port scan, SSH brute-force pattern, suspicious DNS, PQ-readiness report) → JSONL → CLI summary | in progress: pcap and pcapng reading, packet, protocol and flow counts, DNS, TCP flow and TLS hello events, the port scan, SSH and DNS rules and the PQ-readiness report are done; the extended summary is not |
 | v0.2 | Tamper-evident store: hash chain, hybrid-signed batches, `luminol verify` | not started |
 | v0.3 | MCP server with a log-poisoning test suite and a short write-up | not started |
 | v0.4 | Benchmarks on public datasets, committed in `bench/` | not started |

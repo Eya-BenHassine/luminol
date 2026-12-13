@@ -9,11 +9,16 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-/// The rules shipped with luminol, embedded so that the binary works from any directory.
-const BUILTIN: [(&str, &str); 3] = [
+/// The rules shipped with luminol, embedded so that the binary works from any directory. In
+/// directory name order, as [`load_rules`] reads them.
+const BUILTIN: [(&str, &str); 4] = [
     (
         "rules/port_scan/rule.yml",
         include_str!("../../../rules/port_scan/rule.yml"),
+    ),
+    (
+        "rules/pq_readiness/rule.yml",
+        include_str!("../../../rules/pq_readiness/rule.yml"),
     ),
     (
         "rules/ssh_connections/rule.yml",
@@ -97,6 +102,8 @@ pub enum Detection {
     PortScan(PortScanParameters),
     SshConnections(SshConnectionsParameters),
     SuspiciousDns(SuspiciousDnsParameters),
+    /// Takes no parameters.
+    PqReadiness,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -232,6 +239,7 @@ impl Rule {
                 }
                 Ok(())
             }
+            Detection::PqReadiness => Ok(()),
         }
     }
 }

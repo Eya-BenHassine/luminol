@@ -12,10 +12,11 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use luminol_core::{
-    Alert, Dns, DnsQuestion, EndReason, Endpoints, Event, Evidence, Incomplete, Record, TcpFlow,
-    Timestamp,
+    Alert, Dns, DnsQuestion, EndReason, Endpoints, Event, Evidence, Group, HelloDirection,
+    Incomplete, IncompleteReason, PqCategory, PqReadiness, Record, TcpFlow, Timestamp,
+    TlsClientHello, TlsIncomplete, TlsServerHello,
 };
-use luminol_detect::{Coverage, Engine, MAX_SAMPLE_TARGETS, builtin_rules};
+use luminol_detect::{Coverage, Engine, MAX_REPORTED_NAMES, MAX_SAMPLE_TARGETS, builtin_rules};
 use proptest::prelude::*;
 
 const SCANNER: [u8; 4] = [198, 51, 100, 7];
@@ -91,6 +92,7 @@ fn query(names: &[&str], response: bool) -> Dns {
 
 struct Run {
     alerts: Vec<(Option<Timestamp>, Alert)>,
+    reports: Vec<(Option<Timestamp>, PqReadiness)>,
     untimed: u64,
 }
 
@@ -100,10 +102,20 @@ fn run(events: Vec<(Option<Timestamp>, Event)>, flow_packets_dropped: u64) -> Ru
         engine.observe(&Record::new(seq, ts, event));
     }
     let untimed = engine.untimed_events_excluded();
+    let mut alerts = Vec::new();
+    let mut reports = Vec::new();
+    for (ts, event) in engine.finish(Coverage {
+        flow_packets_dropped,
+    }) {
+        match event {
+            Event::Alert(alert) => alerts.push((ts, alert)),
+            Event::PqReadiness(report) => reports.push((ts, report)),
+            other => panic!("the rules write alerts and reports only, got {other:?}"),
+        }
+    }
     Run {
-        alerts: engine.finish(Coverage {
-            flow_packets_dropped,
-        }),
+        alerts,
+        reports,
         untimed,
     }
 }
@@ -302,6 +314,140 @@ fn a_name_is_reported_once_and_the_client_is_the_side_that_asked() {
 fn a_dns_event_without_a_time_is_not_counted_as_excluded() {
     let run = run(vec![(None, Event::Dns(query(&["example"], false)))], 0);
     assert_eq!(run.untimed, 0);
+}
+
+const CLIENT: [u8; 4] = [192, 0, 2, 10];
+const X25519: u16 = 29;
+const X25519_MLKEM768: u16 = 4588;
+
+fn endpoints(src: ([u8; 4], u16), dst: ([u8; 4], u16)) -> Endpoints {
+    Endpoints {
+        iface: 0,
+        src: ip(src.0),
+        sport: src.1,
+        dst: ip(dst.0),
+        dport: dst.1,
+    }
+}
+
+fn client_hello(port: u16, name: &str, groups: &[u16]) -> Event {
+    let groups: Vec<Group> = groups.iter().copied().map(Group::from_id).collect();
+    Event::TlsClientHello(TlsClientHello {
+        endpoints: endpoints((CLIENT, port), (SERVER, 443)),
+        legacy_version: "TLS1.2".to_owned(),
+        supported_versions: vec!["TLS1.3".to_owned()],
+        sni: Some(name.to_owned()),
+        sni_truncated: false,
+        supported_groups: groups.clone(),
+        key_share_groups: groups,
+        lists_truncated: false,
+        segments: 1,
+    })
+}
+
+fn server_hello(port: u16, group: Option<u16>, retry: bool) -> Event {
+    Event::TlsServerHello(TlsServerHello {
+        endpoints: endpoints((SERVER, 443), (CLIENT, port)),
+        version: if group.is_some() { "TLS1.3" } else { "TLS1.2" }.to_owned(),
+        hello_retry_request: retry,
+        selected_group: group.map(Group::from_id),
+    })
+}
+
+fn report(events: Vec<Event>, flow_packets_dropped: u64) -> PqReadiness {
+    let run = run(
+        events.into_iter().map(|event| (at(0), event)).collect(),
+        flow_packets_dropped,
+    );
+    let [(_, report)] = <[_; 1]>::try_from(run.reports).unwrap();
+    report
+}
+
+#[test]
+fn a_server_without_a_group_in_its_hello_is_classical() {
+    // Before TLS 1.3 the ServerHello names no group.
+    let report = report(
+        vec![
+            client_hello(1, "a.example", &[X25519_MLKEM768, X25519]),
+            server_hello(1, None, false),
+        ],
+        0,
+    );
+    assert_eq!(report.category, PqCategory::ClassicalServerDeclined);
+    assert!(report.selected_groups.is_empty());
+}
+
+#[test]
+fn a_group_the_registry_does_not_name_is_unknown() {
+    let report = report(
+        vec![
+            client_hello(1, "a.example", &[X25519_MLKEM768, X25519]),
+            server_hello(1, Some(0x2a2a), false),
+        ],
+        0,
+    );
+    assert_eq!(report.category, PqCategory::Unknown);
+}
+
+#[test]
+fn a_server_hello_without_its_client_hello_is_ready_only_if_post_quantum() {
+    let classical = report(vec![server_hello(1, Some(X25519), false)], 0);
+    assert_eq!(classical.category, PqCategory::Unknown);
+    let hybrid = report(vec![server_hello(1, Some(X25519_MLKEM768), false)], 0);
+    assert_eq!(hybrid.category, PqCategory::PqHybrid);
+}
+
+#[test]
+fn a_retry_request_counts_until_the_hello_after_it() {
+    let offer = || client_hello(1, "a.example", &[X25519_MLKEM768, X25519]);
+    let retry_only = report(
+        vec![offer(), server_hello(1, Some(X25519_MLKEM768), true)],
+        0,
+    );
+    assert_eq!(retry_only.category, PqCategory::PqHybrid);
+
+    let completed = report(
+        vec![
+            offer(),
+            server_hello(1, Some(X25519_MLKEM768), true),
+            offer(),
+            server_hello(1, Some(X25519_MLKEM768), false),
+        ],
+        0,
+    );
+    assert_eq!(completed.category, PqCategory::PqHybrid);
+    assert_eq!(completed.connections.pq_hybrid, 1);
+}
+
+#[test]
+fn an_incomplete_hello_is_an_unknown_handshake() {
+    let incomplete = Event::TlsIncomplete(TlsIncomplete {
+        endpoints: endpoints((SERVER, 443), (CLIENT, 1)),
+        direction: HelloDirection::ServerToClient,
+        reason: IncompleteReason::Gap,
+        bytes_buffered: 10,
+    });
+    let report = report(vec![client_hello(1, "a.example", &[X25519]), incomplete], 0);
+    assert_eq!(report.category, PqCategory::Unknown);
+    assert_eq!(report.connections.unknown, 1);
+}
+
+#[test]
+fn server_names_are_listed_once_up_to_the_cap_and_a_full_table_is_said() {
+    let mut events = Vec::new();
+    for port in 0..10_u16 {
+        events.push(client_hello(
+            port,
+            &format!("n{}.example", port % 9),
+            &[X25519],
+        ));
+        events.push(server_hello(port, Some(X25519), false));
+    }
+    let report = report(events, 3);
+    assert_eq!(report.names.len(), MAX_REPORTED_NAMES);
+    assert!(report.names_truncated);
+    assert_eq!(report.connections.classical_client_no_pq, 10);
+    assert_eq!(report.incomplete, Incomplete::from_dropped(3));
 }
 
 proptest! {

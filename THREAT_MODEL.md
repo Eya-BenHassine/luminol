@@ -72,12 +72,13 @@ These are against A3 and are true of the code today.
   inside a label become `\xNN` (`crates/luminol-core/src/text.rs`). One event is always one line,
   and no name can forge an escape or a label boundary. This protects the format of the log. It does
   not stop a name from reading like an instruction; that is A2 and is addressed in v0.3.
-- **Rules keep bounded state.** The port scan and SSH rules keep one small entry per TCP flow
-  they count, so the flow table bounds them. The DNS rule keeps one alert per distinct name and
-  remembers at most 65,536 names; past that a name may be reported twice, and DNS alerts never
-  outnumber DNS events. Rule files are read at start, at most 64 KiB each, and a file with an
-  unknown field, detector or parameter, an out-of-range threshold or no ATT&CK tag is refused
-  (`crates/luminol-detect/src/rule.rs`).
+- **Rules keep bounded state.** The port scan and SSH rules keep one small entry per TCP flow they
+  count, and the readiness report one per TCP connection that carried a hello, so the flow table
+  bounds them; a report line lists at most 8 server names. The DNS rule keeps one alert per
+  distinct name and remembers at most 65,536 names; past that a name may be reported twice, and
+  DNS alerts never outnumber DNS events. Rule files are read at start, at most 64 KiB each, and a
+  file with an unknown field, detector or parameter, an out-of-range threshold or no ATT&CK tag is
+  refused (`crates/luminol-detect/src/rule.rs`).
 - **Property tests on the parser.** They run with `cargo test`, locally and in CI.
   `crates/luminol-parse/tests/summary.rs` holds seven: arbitrary bytes as a pcap or as a pcapng file
   never panic; arbitrary bytes as Ethernet or cooked frames never panic and every frame is counted;
@@ -156,8 +157,9 @@ document, before the matching milestone is called done.
   address of the SYNs, which an attacker can spoof to blame another host. A scan slower than 50
   targets a minute, or spread over several source addresses, stays under the threshold, and so
   do SSH guesses made over fewer than 10 connections a minute or from many clients. DNS names in
-  alerts are attacker-chosen text, escaped as in events. Rule files are trusted configuration:
-  whoever can change them can turn rules off.
+  alerts are attacker-chosen text, escaped as in events. The readiness report believes the
+  hellos it reads: whoever controls the traffic can make a server look ready or not. Rule files
+  are trusted configuration: whoever can change them can turn rules off.
 - **Flow tracking trusts the segments it sees.** Sequence numbers are not checked and flows
   never time out, so a forged segment (a RST from a third party, for example) changes what a
   `tcp_flow` event reports, and two connections that reuse an address and port pair are

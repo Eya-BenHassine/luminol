@@ -5,23 +5,27 @@
 //! capture time, which the emission order does not follow.
 
 mod detectors;
+mod readiness;
 mod rule;
 mod window;
 
-use luminol_core::{Alert, Record, Timestamp};
+use luminol_core::{Alert, Event, Record, Timestamp};
 
 pub use detectors::{Coverage, MAX_REMEMBERED_NAMES, MAX_SAMPLE_TARGETS};
+pub use readiness::MAX_REPORTED_NAMES;
 pub use rule::{
     Detection, Level, PortScanParameters, RULE_FILE, Rule, RuleError, SshConnectionsParameters,
     Status, SuspiciousDnsParameters, builtin_rules, load_rules,
 };
 
 use detectors::{Finding, PortScan, Seen, SshConnections, SuspiciousDns};
+use readiness::Readiness;
 
 enum Detector {
     PortScan(PortScan),
     SshConnections(SshConnections),
     SuspiciousDns(SuspiciousDns),
+    PqReadiness(Readiness),
 }
 
 impl Detector {
@@ -34,6 +38,7 @@ impl Detector {
             Detection::SuspiciousDns(parameters) => {
                 Self::SuspiciousDns(SuspiciousDns::new(parameters))
             }
+            Detection::PqReadiness => Self::PqReadiness(Readiness::default()),
         }
     }
 
@@ -42,14 +47,10 @@ impl Detector {
             Self::PortScan(detector) => detector.observe(record),
             Self::SshConnections(detector) => detector.observe(record),
             Self::SuspiciousDns(detector) => detector.observe(record),
-        }
-    }
-
-    fn finish(self, coverage: Coverage) -> Vec<Finding> {
-        match self {
-            Self::PortScan(detector) => detector.finish(coverage),
-            Self::SshConnections(detector) => detector.finish(coverage),
-            Self::SuspiciousDns(detector) => detector.finish(),
+            Self::PqReadiness(detector) => {
+                detector.observe(record);
+                Seen::Taken
+            }
         }
     }
 }
@@ -92,23 +93,44 @@ impl Engine {
     }
 
     /// Every alert, ordered by time (alerts without one last), then by rule as given to
-    /// [`Engine::new`], then by subject.
+    /// [`Engine::new`], then by subject; then the readiness report, one line per server, ordered
+    /// by address and port.
     #[must_use]
-    pub fn finish(self, coverage: Coverage) -> Vec<(Option<Timestamp>, Alert)> {
+    pub fn finish(self, coverage: Coverage) -> Vec<(Option<Timestamp>, Event)> {
         let mut alerts = Vec::new();
+        let mut reports = Vec::new();
         for (order, (rule, detector)) in self.rules.into_iter().enumerate() {
             let attack = rule.attack();
-            for finding in detector.finish(coverage) {
+            let findings = match detector {
+                Detector::PortScan(detector) => detector.finish(coverage),
+                Detector::SshConnections(detector) => detector.finish(coverage),
+                Detector::SuspiciousDns(detector) => detector.finish(),
+                Detector::PqReadiness(detector) => {
+                    reports.extend(
+                        detector
+                            .finish(&rule.id, &attack, coverage)
+                            .into_iter()
+                            .map(|(ts, report)| (ts, Event::PqReadiness(report))),
+                    );
+                    continue;
+                }
+            };
+            for Finding {
+                ts,
+                subject,
+                evidence,
+            } in findings
+            {
                 alerts.push((
-                    (finding.ts.is_none(), finding.ts, order),
-                    finding.ts,
+                    (ts.is_none(), ts, order),
+                    ts,
                     Alert {
                         rule: rule.id.clone(),
                         title: rule.title.clone(),
                         level: rule.level.as_str().to_owned(),
                         attack: attack.clone(),
-                        subject: finding.subject,
-                        evidence: finding.evidence,
+                        subject,
+                        evidence,
                     },
                 ));
             }
@@ -116,7 +138,8 @@ impl Engine {
         alerts.sort_by(|a, b| (&a.0, &a.2.subject).cmp(&(&b.0, &b.2.subject)));
         alerts
             .into_iter()
-            .map(|(_, ts, alert)| (ts, alert))
+            .map(|(_, ts, alert)| (ts, Event::Alert(alert)))
+            .chain(reports)
             .collect()
     }
 }

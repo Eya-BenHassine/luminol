@@ -14,8 +14,12 @@ mod common;
 use std::fs;
 use std::path::PathBuf;
 
-use common::{CLIENT_V4, Conversation, SERVER_V4};
-use luminol_core::{Event, Record, write_jsonl};
+use common::{
+    CLIENT_V4, ClientHelloSpec, Conversation, MAX_FRAGMENT, RECORD_HANDSHAKE, SECP256R1, SERVER_V4,
+    TLS12, TLS13, X25519, X25519_MLKEM768, X25519_MLKEM768_CLIENT_SHARE,
+    X25519_MLKEM768_SERVER_SHARE, X25519_SHARE,
+};
+use luminol_core::{Record, write_jsonl};
 use luminol_detect::{Coverage, Engine, RuleError, builtin_rules, load_rules};
 use luminol_parse::{Options, analyse};
 use pcap_file::DataLink;
@@ -46,7 +50,134 @@ fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
                 SHORT_RANDOM_LABEL,
             ])),
         ),
+        ("pq_readiness/servers.pcap", pcap(pq_servers())),
     ]
+}
+
+const X25519_KYBER768_DRAFT: u16 = 25497;
+const MLKEM768: u16 = 513;
+const MLKEM768_CLIENT_SHARE: usize = 1184;
+const MLKEM768_SERVER_SHARE: usize = 1088;
+
+/// A TCP connection from the client to `server` port 443, handshake done.
+fn connection_to(server: [u8; 4], client_port: u16) -> Conversation {
+    let mut conversation = Conversation::midway(client_port, 443);
+    conversation.server = (server, 443);
+    let (client, server) = (conversation.client, conversation.server);
+    conversation.frames = vec![
+        common::tcp_frame(client, server, 999, "S", b""),
+        common::tcp_frame(server, client, 4999, "SA", b""),
+        common::tcp_frame(client, server, 1000, "A", b""),
+    ];
+    conversation
+}
+
+/// One handshake: the client offers `groups` with key shares for `shares`, and the server, if
+/// it answers, selects `selected`.
+fn handshake(
+    server: [u8; 4],
+    client_port: u16,
+    name: &str,
+    groups: &[u16],
+    shares: &[(u16, usize)],
+    selected: Option<(u16, usize)>,
+) -> Vec<Vec<u8>> {
+    let hello = common::tls_records(
+        RECORD_HANDSHAKE,
+        &common::client_hello(&ClientHelloSpec {
+            sni: Some(name.as_bytes()),
+            groups,
+            key_shares: shares,
+            versions: &[TLS13, TLS12],
+            ..Default::default()
+        }),
+        MAX_FRAGMENT,
+    );
+    let cuts: &[usize] = if hello.len() > 1200 { &[1200] } else { &[] };
+    let mut conversation = connection_to(server, client_port);
+    conversation.client_segments(&hello, cuts);
+    if let Some((group, share)) = selected {
+        conversation.server(&common::tls_records(
+            RECORD_HANDSHAKE,
+            &common::server_hello(group, share),
+            MAX_FRAGMENT,
+        ));
+    }
+    conversation.frames
+}
+
+/// One server per readiness category, at 192.0.2.21 to 192.0.2.26. The first server is also
+/// reached by a client that offers no post-quantum group, which does not lower its category.
+fn pq_servers() -> Vec<Vec<u8>> {
+    let hybrid_offer = [X25519_MLKEM768, X25519, SECP256R1];
+    let hybrid_shares = [
+        (X25519_MLKEM768, X25519_MLKEM768_CLIENT_SHARE),
+        (X25519, X25519_SHARE),
+    ];
+    let classical_offer = [X25519, SECP256R1];
+    let classical_shares = [(X25519, X25519_SHARE)];
+    [
+        handshake(
+            [192, 0, 2, 21],
+            49301,
+            "hybrid.example.com",
+            &hybrid_offer,
+            &hybrid_shares,
+            Some((X25519_MLKEM768, X25519_MLKEM768_SERVER_SHARE)),
+        ),
+        handshake(
+            [192, 0, 2, 21],
+            49302,
+            "hybrid.example.com",
+            &classical_offer,
+            &classical_shares,
+            Some((X25519, X25519_SHARE)),
+        ),
+        handshake(
+            [192, 0, 2, 22],
+            49303,
+            "draft.example.com",
+            &[X25519_KYBER768_DRAFT, X25519],
+            &[
+                (X25519_KYBER768_DRAFT, X25519_MLKEM768_CLIENT_SHARE),
+                (X25519, X25519_SHARE),
+            ],
+            Some((X25519_KYBER768_DRAFT, X25519_MLKEM768_SERVER_SHARE)),
+        ),
+        handshake(
+            [192, 0, 2, 23],
+            49304,
+            "mlkem.example.com",
+            &[MLKEM768, X25519],
+            &[(MLKEM768, MLKEM768_CLIENT_SHARE), (X25519, X25519_SHARE)],
+            Some((MLKEM768, MLKEM768_SERVER_SHARE)),
+        ),
+        handshake(
+            [192, 0, 2, 24],
+            49305,
+            "declined.example.com",
+            &hybrid_offer,
+            &hybrid_shares,
+            Some((X25519, X25519_SHARE)),
+        ),
+        handshake(
+            [192, 0, 2, 25],
+            49306,
+            "legacy-client.example.com",
+            &classical_offer,
+            &classical_shares,
+            Some((X25519, X25519_SHARE)),
+        ),
+        handshake(
+            [192, 0, 2, 26],
+            49307,
+            "silent.example.com",
+            &hybrid_offer,
+            &hybrid_shares,
+            None,
+        ),
+    ]
+    .concat()
 }
 
 /// SYNs from the client to `ports` ports of the server. Even ports answer with a RST, odd ones
@@ -141,11 +272,10 @@ fn committed_fixtures_match_the_generator() {
     }
 }
 
-/// The alert lines the shipped rules write for a fixture.
-fn alerts(name: &str) -> Vec<String> {
-    let capture = fs::read(fixture_path(name)).unwrap();
+/// The lines the shipped rules write for a capture, alerts then report.
+fn rule_output(capture: &[u8]) -> Vec<String> {
     let mut engine = Engine::new(builtin_rules().unwrap());
-    let summary = analyse(capture.as_slice(), &Options::default(), |record| {
+    let summary = analyse(capture, &Options::default(), |record| {
         engine.observe(record);
     })
     .unwrap();
@@ -154,12 +284,60 @@ fn alerts(name: &str) -> Vec<String> {
             flow_packets_dropped: summary.flow_packets_dropped,
         })
         .into_iter()
-        .map(|(ts, alert)| {
+        .map(|(ts, event)| {
             let mut out = Vec::new();
-            write_jsonl(&mut out, &Record::new(0, ts, Event::Alert(alert))).unwrap();
+            write_jsonl(&mut out, &Record::new(0, ts, event)).unwrap();
             String::from_utf8(out).unwrap().trim_end().to_owned()
         })
         .collect()
+}
+
+fn of_kind(lines: Vec<String>, kind: &str) -> Vec<String> {
+    let marker = format!(r#""kind":"{kind}""#);
+    lines
+        .into_iter()
+        .filter(|line| line.contains(&marker))
+        .collect()
+}
+
+/// The alert lines the shipped rules write for a rule fixture.
+fn alerts(name: &str) -> Vec<String> {
+    of_kind(rule_output(&fs::read(fixture_path(name)).unwrap()), "alert")
+}
+
+/// The readiness report for a capture, one line per server.
+fn report(path: &PathBuf) -> String {
+    of_kind(rule_output(&fs::read(path).unwrap()), "pq_readiness").join("\n")
+}
+
+#[test]
+fn the_readiness_report_names_every_category() {
+    insta::assert_snapshot!(report(&fixture_path("pq_readiness/servers.pcap")));
+}
+
+#[test]
+fn the_readiness_report_reads_the_tls_fixtures() {
+    for name in [
+        common::TLS13_PQ_SPLIT,
+        common::TLS13_CLASSICAL,
+        common::TLS13_HRR,
+        common::TLS13_HRR_PQ,
+        common::TLS_INCOMPLETE,
+        common::TLS13_RECORD_FRAGMENTS,
+    ] {
+        insta::assert_snapshot!(name, report(&common::fixture_path(name)));
+    }
+}
+
+#[test]
+fn a_retry_to_a_hybrid_group_is_ready_and_a_retry_to_a_classical_one_is_declined() {
+    let category = |name| {
+        let report = report(&common::fixture_path(name));
+        let start = report.find(r#""category":""#).unwrap() + 12;
+        report[start..start + report[start..].find('"').unwrap()].to_owned()
+    };
+    assert_eq!(category(common::TLS13_HRR_PQ), "pq_hybrid");
+    assert_eq!(category(common::TLS13_HRR), "classical_server_declined");
 }
 
 #[test]
@@ -249,7 +427,15 @@ fn the_rule_files_load_and_match_the_built_in_rules() {
     let builtin = builtin_rules().unwrap();
     assert_eq!(load_rules(&rules_dir()).unwrap(), builtin);
     let ids: Vec<&str> = builtin.iter().map(|rule| rule.id.as_str()).collect();
-    assert_eq!(ids, ["port-scan", "ssh-connections", "suspicious-dns"]);
+    assert_eq!(
+        ids,
+        [
+            "port-scan",
+            "pq-readiness",
+            "ssh-connections",
+            "suspicious-dns"
+        ]
+    );
     for rule in &builtin {
         assert!(!rule.attack().is_empty(), "{} maps to ATT&CK", rule.id);
         assert!(

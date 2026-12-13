@@ -1,0 +1,27 @@
+# Sigma-style metadata. The logic is the pq_readiness detector in luminol-detect. This rule
+# reports rather than alerts: it writes one pq_readiness line per TLS server.
+title: Post-quantum readiness of TLS servers
+id: pq-readiness
+status: experimental
+description: >-
+  For each TLS server (address and port), the key exchange group it selected, read from the
+  ClientHello and ServerHello, which travel in clear text. A HelloRetryRequest counts as the
+  server's choice. A server that selects only classical groups exposes its traffic to "harvest
+  now, decrypt later": recorded today, decrypted once a large quantum computer exists. The
+  ATT&CK mapping names that related threat; this rule detects no attack. Connections over QUIC,
+  DTLS or STARTTLS are not read and do not appear.
+author: Eya Ben Hassine
+date: 2026-12-13
+references:
+  - https://www.iana.org/assignments/tls-parameters/tls-parameters.xhtml#tls-parameters-8
+  - https://attack.mitre.org/techniques/T1040/
+tags:
+  - attack.credential-access
+  - attack.discovery
+  - attack.t1040
+level: informational
+falsepositives:
+  - A server that supports a post-quantum group but was only reached by clients that do not
+    offer one is reported as classical_client_no_pq, not as ready.
+detection:
+  detector: pq_readiness

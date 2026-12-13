@@ -109,11 +109,11 @@ fn events(file: &Path, options: &Options, rules: Option<&Path>) -> Result<PcapSu
     let coverage = Coverage {
         flow_packets_dropped: summary.flow_packets_dropped,
     };
-    for (seq, (ts, alert)) in (next_seq..).zip(engine.finish(coverage)) {
+    for (seq, (ts, event)) in (next_seq..).zip(engine.finish(coverage)) {
         if failure.is_some() {
             break;
         }
-        let record = Record::new(seq, ts, luminol_core::Event::Alert(alert));
+        let record = Record::new(seq, ts, event);
         failure = luminol_core::write_jsonl(&mut out, &record).err();
     }
 

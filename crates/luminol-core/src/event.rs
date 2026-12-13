@@ -10,6 +10,7 @@ use serde::Serialize;
 
 use crate::alert::Alert;
 use crate::groups::Group;
+use crate::readiness::PqReadiness;
 use crate::timestamp::Timestamp;
 
 /// Bumped whenever a field changes meaning or disappears, so that a reader can refuse lines it
@@ -52,6 +53,7 @@ pub enum Event {
     TlsIncomplete(TlsIncomplete),
     TcpFlow(TcpFlow),
     Alert(Alert),
+    PqReadiness(PqReadiness),
 }
 
 /// Who sent what to whom. `src` is the sender of the packet or stream the event describes; for

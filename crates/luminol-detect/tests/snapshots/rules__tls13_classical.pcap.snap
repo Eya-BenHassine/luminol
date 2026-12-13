@@ -1,0 +1,5 @@
+---
+source: crates/luminol-detect/tests/rules.rs
+expression: "report(&common::fixture_path(name))"
+---
+{"v":1,"seq":0,"ts":"2023-11-14T22:13:20.003000000Z","kind":"pq_readiness","rule":"pq-readiness","attack":["T1040"],"attack_note":"related threat, not a detection","server":"192.0.2.20","port":443,"names":["classical.example.com"],"category":"classical_client_no_pq","selected_groups":[{"id":29,"name":"x25519"}],"connections":{"classical_client_no_pq":1}}

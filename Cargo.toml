@@ -28,6 +28,8 @@ luminol-detect = { path = "crates/luminol-detect" }
 
 clap = { version = "4.6", features = ["derive"] }
 etherparse = "0.21"
+# Tests only: snapshots of reports. Colours are left out.
+insta = { version = "1.49", default-features = false }
 pcap-file = "3.0"
 # Tests only: measures the peak memory of a parser run.
 peak_alloc = "0.3"
