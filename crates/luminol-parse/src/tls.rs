@@ -475,24 +475,20 @@ fn is_ahead(sequence: u32, next: u32) -> bool {
     distance != 0 && distance < 1 << 31
 }
 
-/// Whether a TCP payload opens with a TLS record that starts a hello, and which one.
+/// Whether a TCP payload opens with a TLS record that starts a hello.
 ///
 /// This is for a segment of a flow that is not being followed, where one segment is all there
 /// is to go by.
-pub(crate) fn hello_start(payload: &[u8]) -> Option<HelloDirection> {
+pub(crate) fn starts_hello(payload: &[u8]) -> bool {
     let &[kind, major, minor, high, low, message, ..] = payload else {
-        return None;
+        return false;
     };
     let length = usize::from(u16::from_be_bytes([high, low]));
-    if kind != HANDSHAKE || major != 3 || minor > 4 || !(1..=MAX_PLAINTEXT_BYTES).contains(&length)
-    {
-        return None;
-    }
-    match message {
-        CLIENT_HELLO => Some(HelloDirection::ClientToServer),
-        SERVER_HELLO => Some(HelloDirection::ServerToClient),
-        _ => None,
-    }
+    kind == HANDSHAKE
+        && major == 3
+        && minor <= 4
+        && (1..=MAX_PLAINTEXT_BYTES).contains(&length)
+        && matches!(message, CLIENT_HELLO | SERVER_HELLO)
 }
 
 /// Reads fields off the front of a byte slice.

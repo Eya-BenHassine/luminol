@@ -173,8 +173,6 @@ pub enum IncompleteReason {
     /// The capture holds no more bytes of the hello: it stops there, or the connection was
     /// closed first.
     CaptureEnded,
-    /// The flow table was full, so the stream was not followed.
-    FlowDropped,
     /// The bytes were all there and are not a well-formed hello.
     ParseError,
     /// The memory luminol allows for reassembly, over all connections, was in use.
@@ -463,7 +461,6 @@ mod tests {
             IncompleteReason::Gap,
             IncompleteReason::CapExceeded,
             IncompleteReason::CaptureEnded,
-            IncompleteReason::FlowDropped,
             IncompleteReason::ParseError,
             IncompleteReason::MemoryCap,
         ]
@@ -477,7 +474,6 @@ mod tests {
                 r#""gap""#,
                 r#""cap_exceeded""#,
                 r#""capture_ended""#,
-                r#""flow_dropped""#,
                 r#""parse_error""#,
                 r#""memory_cap""#
             ]

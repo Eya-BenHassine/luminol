@@ -8,15 +8,15 @@ use std::path::Path;
 use std::time::Duration;
 
 use etherparse::{LaxLinkExtSlice, LaxNetSlice, TransportSlice};
-use luminol_core::{Endpoints, Event, IncompleteReason, Record, Timestamp};
+use luminol_core::{Endpoints, Event, Record, Timestamp};
 use pcap_file::DataLink;
 
 use crate::capture::{End, Item, OversizedRecord, read_capture};
 use crate::dns;
 use crate::error::ParseError;
-use crate::flow::{self, Endpoint, Segment, TcpState};
+use crate::flow::{Endpoint, Segment, TcpState};
 use crate::link::{self, Frame};
-use crate::tls::{self, Budget, Found};
+use crate::tls::{self, Budget};
 
 /// A protocol header that was decoded in at least one packet.
 ///
@@ -126,6 +126,10 @@ pub struct PcapSummary {
     /// TLS hellos that started and could not be read in full. Each is reported as a
     /// `tls_incomplete` event with its reason.
     pub tls_incomplete_events: u64,
+    /// Segments of untracked TCP flows (see `flow_packets_dropped`) whose payload starts a TLS
+    /// hello. They produce no event: a retransmission or a flood of them would multiply the
+    /// output, while a count stays one line.
+    pub tls_hello_segments_untracked: u64,
     /// Well-framed pcapng blocks that carry no packet luminol reads: name resolution, interface
     /// statistics, custom blocks and block types it does not know.
     pub blocks_skipped: u64,
@@ -423,24 +427,8 @@ impl<S: FnMut(&Record)> Analyser<S> {
             }
             Entry::Vacant(_) => {
                 self.summary.flow_packets_dropped += 1;
-                // The flow is not followed, so a hello that starts here will never be read.
-                // That is said once per such segment, not left unreported.
-                if let Some(direction) = tls::hello_start(segment.payload) {
-                    let sender = Endpoints {
-                        iface,
-                        src: segment.from.0,
-                        sport: segment.from.1,
-                        dst: segment.to.0,
-                        dport: segment.to.1,
-                    };
-                    self.found.push(flow::tls_event(
-                        sender,
-                        Found::Incomplete {
-                            direction,
-                            reason: IncompleteReason::FlowDropped,
-                            bytes_buffered: 0,
-                        },
-                    ));
+                if tls::starts_hello(segment.payload) {
+                    self.summary.tls_hello_segments_untracked += 1;
                 }
             }
         }

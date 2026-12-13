@@ -155,7 +155,6 @@ A hello that starts and cannot be read in full is never dropped silently: it bec
 | `gap` | A segment is missing from the capture: more than 32 segments or 16 KiB arrived behind the hole, or the capture ended with the hole still open. |
 | `cap_exceeded` | The hello is longer than 16 KiB (16,384 bytes of handshake message, TLS record headers not counted). It is reported as soon as its length is known and is not buffered. |
 | `capture_ended` | The capture holds no more bytes of the hello: it stops there, or the connection was closed first. |
-| `flow_dropped` | The flow table was full, so the stream was not followed. One event per segment that starts a hello. |
 | `parse_error` | The bytes were all there and are not a well-formed hello. |
 | `memory_cap` | The memory for reassembly, 64 MiB over all connections, was in use. |
 
@@ -203,7 +202,8 @@ What does not work yet:
   checked, so a stray or forged segment changes a flow's flags and counts.
 - At most `--max-flows` flows are tracked (1,000,000 by default). Past that, packets of new
   flows are counted on a `flow table full` line, the flow counts become a lower bound, and the
-  TCP flows that were not tracked produce no event.
+  TCP flows that were not tracked produce no event, TLS hellos included: segments that start a
+  hello in such a flow are only counted (`tls_hello_segments_untracked`).
 - IP fragments are counted as IPv4 or IPv6 and as unsupported; they are not reassembled.
 - DNS over TCP, multicast DNS (port 5353) and LLMNR (port 5355) are not read yet.
 - **QUIC and HTTP/3 are not read.** Their handshake travels over UDP and its first packets are

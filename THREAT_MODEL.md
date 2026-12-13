@@ -143,9 +143,9 @@ document, before the matching milestone is called done.
 - **TLS coverage stops at TCP.** QUIC and HTTP/3, DTLS and STARTTLS are not read, and with
   Encrypted Client Hello only the outer hello is. A readiness map built on these events says
   nothing about connections luminol did not read, and must say so.
-- **A full flow table costs TLS events too.** A hello in a flow that is not tracked is reported
-  as `tls_incomplete` with the reason `flow_dropped`, once per segment that starts a hello, and
-  its content is not read.
+- **A full flow table costs TLS events too.** A hello in a flow that is not tracked is not read
+  and gives no event. Segments that start one are only counted (`tls_hello_segments_untracked`
+  in the summary), so a flood of them cannot multiply the output.
 - **Flow tracking trusts the segments it sees.** Sequence numbers are not checked and flows
   never time out, so a forged segment (a RST from a third party, for example) changes what a
   `tcp_flow` event reports, and two connections that reuse an address and port pair are

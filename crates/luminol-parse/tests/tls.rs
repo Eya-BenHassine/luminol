@@ -490,10 +490,13 @@ fn gives_up_on_a_gap_once_too_many_segments_wait_behind_it() {
 }
 
 #[test]
-fn reports_a_hello_in_a_flow_that_is_not_tracked() {
+fn counts_hellos_in_flows_that_are_not_tracked_without_an_event() {
+    let client_hello = pq_hello();
     let mut conversation = Conversation::midway(49200, 443);
     conversation
-        .client(&pq_hello())
+        .client(&client_hello)
+        // Sent twice and counted twice: one event per segment would repeat the same way.
+        .client(&client_hello)
         .server(&records(&common::server_hello(X25519, X25519_SHARE)))
         .server(b"not a hello");
 
@@ -505,24 +508,10 @@ fn reports_a_hello_in_a_flow_that_is_not_tracked() {
         },
     );
 
-    assert_eq!(
-        tails(&tls(&lines), "kind"),
-        [
-            concat!(
-                r#""kind":"tls_incomplete","#,
-                r#""iface":0,"src":"192.0.2.10","sport":49200,"dst":"192.0.2.20","dport":443,"#,
-                r#""direction":"client_to_server","reason":"flow_dropped","bytes_buffered":0}"#,
-            ),
-            concat!(
-                r#""kind":"tls_incomplete","#,
-                r#""iface":0,"src":"192.0.2.20","sport":443,"dst":"192.0.2.10","dport":49200,"#,
-                r#""direction":"server_to_client","reason":"flow_dropped","bytes_buffered":0}"#,
-            ),
-        ]
-    );
-    assert_eq!(lines.len(), 2);
-    assert_eq!(summary.flow_packets_dropped, 3);
-    assert_eq!(summary.tls_incomplete_events, 2);
+    assert!(lines.is_empty(), "{lines:?}");
+    assert_eq!(summary.flow_packets_dropped, 4);
+    assert_eq!(summary.tls_hello_segments_untracked, 3);
+    assert_eq!(summary.tls_incomplete_events, 0);
 }
 
 #[test]
