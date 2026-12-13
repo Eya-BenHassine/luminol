@@ -91,7 +91,7 @@ TCP connections and TLS hellos.
 $ cargo run -p luminol-cli -- events tests/fixtures/tcp_handshake_and_dns.pcap
 {"v":1,"seq":0,"ts":"2023-11-14T22:13:20.003000000Z","kind":"dns","iface":0,"src":"192.0.2.10","sport":53124,"dst":"192.0.2.53","dport":53,"id":6699,"response":false,"opcode":0,"rcode":0,"qdcount":1,"ancount":0,"questions":[{"name":"example.com","qtype":"A"}],"answers":[]}
 {"v":1,"seq":1,"ts":"2023-11-14T22:13:20.004000000Z","kind":"dns","iface":0,"src":"192.0.2.53","sport":53,"dst":"192.0.2.10","dport":53124,"id":6699,"response":true,"opcode":0,"rcode":0,"qdcount":1,"ancount":1,"questions":[{"name":"example.com","qtype":"A"}],"answers":[{"name":"example.com","rtype":"A","ttl":60,"data":"192.0.2.80"}]}
-{"v":1,"seq":2,"ts":"2023-11-14T22:13:20.000000000Z","kind":"tcp_flow","iface":0,"src":"192.0.2.10","sport":49152,"dst":"192.0.2.20","dport":443,"end":"2023-11-14T22:13:20.002000000Z","end_reason":"capture_ended","src_packets":2,"dst_packets":1,"src_bytes":0,"dst_bytes":0,"syn":true,"syn_ack":true,"established":true,"fin":false,"rst":null,"ssh_banner":null}
+{"v":1,"seq":2,"ts":"2023-11-14T22:13:20.000000000Z","kind":"tcp_flow","iface":0,"src":"192.0.2.10","sport":49152,"dst":"192.0.2.20","dport":443,"end":"2023-11-14T22:13:20.002000000Z","end_reason":"capture_ended","src_packets":2,"dst_packets":1,"src_bytes":0,"dst_bytes":0,"syn":true,"syn_ack":true,"established":true,"fin":false,"rst":false,"ssh_banner":null}
 ```
 
 Every line carries:
@@ -166,8 +166,9 @@ How a `tcp_flow` event is produced:
 - `src` is the side that sent the SYN. When the capture starts after the connection did, `syn`
   is `false` and `src` is the side seen first, or the receiver of a SYN-ACK seen first.
 - `syn_ack` says the other side answered with a SYN-ACK, and `established` that `src` then
-  acknowledged it. `rst` names the side that sent the first RST. `end_reason` is `rst` if a RST
-  was seen, otherwise `fin` if a FIN was seen, otherwise `capture_ended`.
+  acknowledged it. `fin` and `rst` say either side sent one. These five are always `true` or
+  `false`, never `null`. `end_reason` is `rst` if a RST was seen, otherwise `fin` if a FIN
+  was seen, otherwise `capture_ended`.
 - `src_bytes` and `dst_bytes` count the TCP payload bytes the capture holds. Retransmitted
   bytes count again, and a short snapshot length makes the numbers smaller than what was sent.
 - `ssh_banner` is the first line `src` sent when it starts with `SSH-`, cut at 255 bytes

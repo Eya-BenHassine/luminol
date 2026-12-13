@@ -203,8 +203,8 @@ pub struct TcpFlow {
     /// `src` acknowledged the SYN-ACK.
     pub established: bool,
     pub fin: bool,
-    /// Which side sent the first RST, if any.
-    pub rst: Option<Direction>,
+    /// Either side sent a RST.
+    pub rst: bool,
     /// The identification line `src` opened with, when it starts with `SSH-`.
     pub ssh_banner: Option<String>,
     #[serde(skip_serializing_if = "is_false")]
@@ -220,13 +220,6 @@ pub enum EndReason {
     Rst,
     /// The capture stops while the connection is still open.
     CaptureEnded,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Direction {
-    Src,
-    Dst,
 }
 
 // Serde hands the field over by reference.
@@ -509,7 +502,7 @@ mod tests {
                 syn_ack: true,
                 established: true,
                 fin: false,
-                rst: Some(Direction::Dst),
+                rst: true,
                 ssh_banner: Some(banner.text),
                 ssh_banner_truncated: banner.truncated,
             }),
@@ -522,7 +515,7 @@ mod tests {
                 r#""iface":0,"src":"192.0.2.10","sport":40000,"dst":"192.0.2.22","dport":22,"#,
                 r#""end":"1970-01-01T00:00:12.500000000Z","end_reason":"rst","#,
                 r#""src_packets":6,"dst_packets":5,"src_bytes":21,"dst_bytes":41,"#,
-                r#""syn":true,"syn_ack":true,"established":true,"fin":false,"rst":"dst","#,
+                r#""syn":true,"syn_ack":true,"established":true,"fin":false,"rst":true,"#,
                 r#""ssh_banner":"SSH-2.0-OpenSSH_9.6"}"#,
                 "\n"
             )

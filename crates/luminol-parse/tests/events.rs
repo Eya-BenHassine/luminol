@@ -62,7 +62,7 @@ fn emits_dns_events_as_they_are_read_and_the_tcp_flow_at_the_end() {
                 r#""iface":0,"src":"192.0.2.10","sport":49152,"dst":"192.0.2.20","dport":443,"#,
                 r#""end":"2023-11-14T22:13:20.002000000Z","end_reason":"capture_ended","#,
                 r#""src_packets":2,"dst_packets":1,"src_bytes":0,"dst_bytes":0,"#,
-                r#""syn":true,"syn_ack":true,"established":true,"fin":false,"rst":null,"#,
+                r#""syn":true,"syn_ack":true,"established":true,"fin":false,"rst":false,"#,
                 r#""ssh_banner":null}"#,
             ),
             "\n",
@@ -116,7 +116,7 @@ fn reports_an_ssh_connection_with_its_banner_and_its_close() {
             r#""iface":0,"src":"192.0.2.10","sport":40000,"dst":"192.0.2.20","dport":22,"#,
             r#""end":"2023-11-14T22:13:20.006000000Z","end_reason":"fin","#,
             r#""src_packets":4,"dst_packets":3,"src_bytes":21,"dst_bytes":21,"#,
-            r#""syn":true,"syn_ack":true,"established":true,"fin":true,"rst":null,"#,
+            r#""syn":true,"syn_ack":true,"established":true,"fin":true,"rst":false,"#,
             r#""ssh_banner":"SSH-2.0-OpenSSH_9.6"}"#,
         )]
     );
@@ -148,7 +148,7 @@ fn reports_flows_in_the_order_their_first_packets_were_read() {
         flow_field(&lines, "established"),
         ["false", "false", "false"]
     );
-    assert_eq!(flow_field(&lines, "rst"), [r#""dst""#, "null", r#""src""#]);
+    assert_eq!(flow_field(&lines, "rst"), ["true", "false", "true"]);
     assert_eq!(
         flow_field(&lines, "end_reason"),
         [r#""rst""#, r#""capture_ended""#, r#""rst""#]

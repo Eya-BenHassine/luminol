@@ -3,8 +3,8 @@
 use std::net::IpAddr;
 
 use luminol_core::{
-    Direction, EndReason, Endpoints, Event, TcpFlow, Timestamp, TlsClientHello, TlsIncomplete,
-    TlsServerHello, Untrusted, escape,
+    EndReason, Endpoints, Event, TcpFlow, Timestamp, TlsClientHello, TlsIncomplete, TlsServerHello,
+    Untrusted, escape,
 };
 
 use crate::tls::{Budget, Found, HelloStream};
@@ -78,7 +78,7 @@ impl TcpState {
                 syn_ack: false,
                 established: false,
                 fin: false,
-                rst: None,
+                rst: false,
                 ssh_banner: None,
                 ssh_banner_truncated: false,
             },
@@ -103,7 +103,7 @@ impl TcpState {
 
         let bytes = segment.payload.len() as u64;
         let from_src = segment.from == (flow.endpoints.src, flow.endpoints.sport);
-        let direction = if from_src {
+        if from_src {
             flow.src_packets += 1;
             flow.src_bytes += bytes;
             if segment.syn && !segment.ack {
@@ -118,21 +118,19 @@ impl TcpState {
                     flow.ssh_banner_truncated = banner.truncated;
                 }
             }
-            Direction::Src
         } else {
             flow.dst_packets += 1;
             flow.dst_bytes += bytes;
             if segment.syn && segment.ack {
                 flow.syn_ack = true;
             }
-            Direction::Dst
-        };
+        }
 
         if segment.fin {
             flow.fin = true;
         }
         if segment.rst {
-            flow.rst.get_or_insert(direction);
+            flow.rst = true;
         }
 
         let Some(streams) = self.tls.as_deref_mut() else {
@@ -182,7 +180,7 @@ impl TcpState {
     /// flow's last packet, then the flow itself, stamped with its first.
     pub(crate) fn finish(self, events: &mut Vec<(Option<Timestamp>, Event)>) {
         let mut flow = self.flow;
-        flow.end_reason = if flow.rst.is_some() {
+        flow.end_reason = if flow.rst {
             EndReason::Rst
         } else if flow.fin {
             EndReason::Fin
@@ -326,7 +324,7 @@ mod tests {
         assert_eq!((flow.src_packets, flow.dst_packets), (4, 3));
         assert_eq!((flow.src_bytes, flow.dst_bytes), (32, 16));
         assert!(flow.syn && flow.syn_ack && flow.established && flow.fin);
-        assert_eq!(flow.rst, None);
+        assert!(!flow.rst);
         assert_eq!(flow.end_reason, EndReason::Fin);
         assert_eq!(
             flow.ssh_banner.as_deref(),
@@ -340,7 +338,7 @@ mod tests {
         let (_, flow) = follow(&[segment(CLIENT, "S", b""), segment(SERVER, "RA", b"")]);
 
         assert!(flow.syn && !flow.syn_ack && !flow.established);
-        assert_eq!(flow.rst, Some(Direction::Dst));
+        assert!(flow.rst);
         assert_eq!(flow.end_reason, EndReason::Rst);
     }
 
@@ -354,7 +352,7 @@ mod tests {
         ]);
 
         assert!(flow.syn && flow.syn_ack && !flow.established);
-        assert_eq!(flow.rst, Some(Direction::Src));
+        assert!(flow.rst);
     }
 
     #[test]
@@ -382,17 +380,6 @@ mod tests {
         assert_eq!((flow.endpoints.src, flow.endpoints.sport), SERVER);
         assert!(!flow.syn && !flow.syn_ack && !flow.established);
         assert_eq!(flow.src_bytes, 4);
-    }
-
-    #[test]
-    fn the_first_reset_decides_who_reset() {
-        let (_, flow) = follow(&[
-            segment(CLIENT, "S", b""),
-            segment(SERVER, "R", b""),
-            segment(CLIENT, "R", b""),
-        ]);
-
-        assert_eq!(flow.rst, Some(Direction::Dst));
     }
 
     #[test]
