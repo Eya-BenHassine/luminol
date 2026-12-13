@@ -41,7 +41,9 @@ pub struct Writer {
     dir: PathBuf,
     store_id: StoreId,
     options: StoreOptions,
-    segment: BufWriter<File>,
+    /// The open segment; `None` after a batch closed one, until the next line opens another,
+    /// so that a writer stopped between segments leaves no empty file.
+    segment: Option<BufWriter<File>>,
     segment_records: u64,
     /// Seq of the next record.
     seq: u64,
@@ -99,7 +101,7 @@ impl Writer {
             dir: dir.to_owned(),
             store_id,
             options,
-            segment: open_segment(dir, 0)?,
+            segment: None,
             segment_records: 0,
             seq: 0,
             prev: RecordHash::ZERO,
@@ -173,18 +175,24 @@ impl Writer {
         self.batch_count = 0;
         self.batches += 1;
 
-        self.segment.flush()?;
-        self.segment.get_ref().sync_data()?;
+        if let Some(segment) = &mut self.segment {
+            segment.flush()?;
+            segment.get_ref().sync_data()?;
+        }
         if !last && self.segment_records >= self.options.segment_records {
-            self.segment = open_segment(&self.dir, self.seq)?;
+            self.segment = None;
             self.segment_records = 0;
         }
         Ok(())
     }
 
     fn write_line(&mut self, line: &[u8]) -> io::Result<RecordHash> {
-        self.segment.write_all(line)?;
-        self.segment.write_all(b"\n")?;
+        let segment = match &mut self.segment {
+            Some(segment) => segment,
+            None => self.segment.insert(open_segment(&self.dir, self.seq)?),
+        };
+        segment.write_all(line)?;
+        segment.write_all(b"\n")?;
         let hash = record_hash(self.store_id, line);
         self.prev = hash;
         self.seq += 1;
