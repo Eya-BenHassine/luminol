@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -13,6 +14,7 @@ use pcap_file::DataLink;
 use crate::capture::{End, Item, OversizedRecord, read_capture};
 use crate::dns;
 use crate::error::ParseError;
+use crate::flow::{Endpoint, Segment, TcpState};
 use crate::link::{self, Frame};
 
 /// A protocol header that was decoded in at least one packet.
@@ -91,13 +93,15 @@ pub struct PcapSummary {
     pub unsupported: u64,
     /// Number of packets in which each protocol header was decoded.
     pub protocols: BTreeMap<Protocol, u64>,
-    /// Distinct TCP conversations. Both directions of a conversation count as one flow.
+    /// Distinct TCP conversations. Both directions of a conversation count as one flow, and
+    /// each is reported as one `tcp_flow` event.
     pub tcp_flows: u64,
     /// Distinct UDP conversations, counted the same way.
     pub udp_flows: u64,
     /// TCP and UDP packets that belonged to no tracked flow because the flow table was full.
     /// This counts packets, not flows: telling the dropped flows apart would need the very
-    /// memory the cap protects. When it is not zero, the flow counts are a lower bound.
+    /// memory the cap protects. When it is not zero, the flow counts are a lower bound and the
+    /// TCP flows that were not tracked produce no event.
     pub flow_packets_dropped: u64,
     /// Packets with no usable capture time: pcapng simple packet blocks, which carry none, and
     /// times past the year 9999. Their events have a null `ts` and are left out of every rule
@@ -124,8 +128,6 @@ enum Transport {
     Tcp,
     Udp,
 }
-
-type Endpoint = (IpAddr, u16);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct FlowKey {
@@ -188,7 +190,7 @@ pub fn analyse<R: Read>(
 ) -> Result<PcapSummary, ParseError> {
     let mut analyser = Analyser {
         summary: PcapSummary::default(),
-        flows: HashSet::new(),
+        flows: HashMap::new(),
         max_flows: options.max_flows,
         next_seq: 0,
         sink,
@@ -208,7 +210,7 @@ pub fn analyse<R: Read>(
         Item::SkippedBlock => analyser.summary.blocks_skipped += 1,
     })?;
 
-    let mut summary = analyser.summary;
+    let mut summary = analyser.finish();
     match end {
         End::Complete => {}
         End::Truncated => summary.truncated = true,
@@ -234,9 +236,14 @@ pub fn analyse_file(
 /// multicast DNS and LLMNR, on other ports, are not read.
 const DNS_PORT: u16 = 53;
 
+enum FlowState {
+    Udp,
+    Tcp(TcpState),
+}
+
 struct Analyser<S> {
     summary: PcapSummary,
-    flows: HashSet<FlowKey>,
+    flows: HashMap<FlowKey, FlowState>,
     max_flows: usize,
     next_seq: u64,
     sink: S,
@@ -250,16 +257,167 @@ impl<S: FnMut(&Record)> Analyser<S> {
     }
 
     fn packet(&mut self, link: DataLink, iface: u32, ts: Option<Duration>, frame: &[u8]) {
+        let summary = &mut self.summary;
+        summary.packets += 1;
         let ts = ts.and_then(Timestamp::from_unix);
         if ts.is_none() {
-            self.summary.untimed_packets += 1;
+            summary.untimed_packets += 1;
         }
 
-        if let Some((endpoints, message)) =
-            self.summary
-                .record(link, frame, &mut self.flows, self.max_flows, iface)
+        // pcapng interfaces each have their own link type, so this is decided per packet.
+        let (link, packet) = match link::decode(link, frame) {
+            Frame::Sliced { link, packet } => (link, packet),
+            Frame::Opaque { link } => {
+                summary.seen(link);
+                summary.unsupported += 1;
+                return;
+            }
+            Frame::Cut => {
+                summary.malformed += 1;
+                return;
+            }
+            Frame::UnsupportedLink => {
+                summary.unsupported += 1;
+                return;
+            }
+        };
+        if packet.stop_err.is_some() {
+            summary.malformed += 1;
+        } else if match (&packet.net, &packet.transport) {
+            (None, _) => true,
+            (Some(LaxNetSlice::Ipv4(_) | LaxNetSlice::Ipv6(_)), None) => true,
+            (Some(_), _) => false,
+        } {
+            summary.unsupported += 1;
+        }
+
+        summary.seen(link);
+        // A packet counts once per protocol, however many tags it carries.
+        if packet
+            .link_exts
+            .iter()
+            .any(|ext| matches!(ext, LaxLinkExtSlice::Vlan(_)))
         {
-            match dns::parse(endpoints, message) {
+            summary.seen(Protocol::Vlan);
+        }
+        if packet
+            .link_exts
+            .iter()
+            .any(|ext| matches!(ext, LaxLinkExtSlice::Macsec(_)))
+        {
+            summary.seen(Protocol::Macsec);
+        }
+
+        let addresses = match &packet.net {
+            Some(LaxNetSlice::Ipv4(ip)) => {
+                summary.seen(Protocol::Ipv4);
+                let header = ip.header();
+                Some((
+                    IpAddr::V4(header.source_addr()),
+                    IpAddr::V4(header.destination_addr()),
+                ))
+            }
+            Some(LaxNetSlice::Ipv6(ip)) => {
+                summary.seen(Protocol::Ipv6);
+                let header = ip.header();
+                Some((
+                    IpAddr::V6(header.source_addr()),
+                    IpAddr::V6(header.destination_addr()),
+                ))
+            }
+            Some(LaxNetSlice::Arp(_)) => {
+                summary.seen(Protocol::Arp);
+                None
+            }
+            None => None,
+        };
+
+        match &packet.transport {
+            Some(TransportSlice::Tcp(tcp)) => {
+                summary.seen(Protocol::Tcp);
+                if let Some((source, destination)) = addresses {
+                    self.tcp(
+                        iface,
+                        ts,
+                        &Segment {
+                            from: (source, tcp.source_port()),
+                            to: (destination, tcp.destination_port()),
+                            syn: tcp.syn(),
+                            ack: tcp.ack(),
+                            fin: tcp.fin(),
+                            rst: tcp.rst(),
+                            payload: tcp.payload(),
+                        },
+                    );
+                }
+            }
+            Some(TransportSlice::Udp(udp)) => {
+                summary.seen(Protocol::Udp);
+                if let Some((source, destination)) = addresses {
+                    self.udp(
+                        iface,
+                        ts,
+                        (source, udp.source_port()),
+                        (destination, udp.destination_port()),
+                        udp.payload(),
+                    );
+                }
+            }
+            Some(TransportSlice::Icmpv4(_)) => summary.seen(Protocol::Icmpv4),
+            Some(TransportSlice::Icmpv6(_)) => summary.seen(Protocol::Icmpv6),
+            Some(TransportSlice::Igmp(_)) => summary.seen(Protocol::Igmp),
+            None => {}
+        }
+    }
+
+    fn tcp(&mut self, iface: u32, ts: Option<Timestamp>, segment: &Segment<'_>) {
+        let tracked = self.flows.len();
+        match self
+            .flows
+            .entry(FlowKey::new(Transport::Tcp, segment.from, segment.to))
+        {
+            Entry::Occupied(mut entry) => {
+                if let FlowState::Tcp(state) = entry.get_mut() {
+                    state.update(ts, segment);
+                }
+            }
+            Entry::Vacant(entry) if tracked < self.max_flows => {
+                let order = self.summary.packets;
+                entry.insert(FlowState::Tcp(TcpState::open(order, iface, ts, segment)));
+                self.summary.tcp_flows += 1;
+            }
+            Entry::Vacant(_) => self.summary.flow_packets_dropped += 1,
+        }
+    }
+
+    fn udp(
+        &mut self,
+        iface: u32,
+        ts: Option<Timestamp>,
+        from: Endpoint,
+        to: Endpoint,
+        payload: &[u8],
+    ) {
+        let tracked = self.flows.len();
+        match self.flows.entry(FlowKey::new(Transport::Udp, from, to)) {
+            Entry::Occupied(_) => {}
+            Entry::Vacant(entry) if tracked < self.max_flows => {
+                entry.insert(FlowState::Udp);
+                self.summary.udp_flows += 1;
+            }
+            Entry::Vacant(_) => self.summary.flow_packets_dropped += 1,
+        }
+
+        // A DNS message is read on its own, so it is reported even when the flow table is full.
+        if from.1 == DNS_PORT || to.1 == DNS_PORT {
+            let endpoints = Endpoints {
+                iface,
+                src: from.0,
+                sport: from.1,
+                dst: to.0,
+                dport: to.1,
+            };
+            match dns::parse(endpoints, payload) {
                 Some(dns) => {
                     self.summary.dns_events += 1;
                     self.emit(ts, Event::Dns(dns));
@@ -268,155 +426,28 @@ impl<S: FnMut(&Record)> Analyser<S> {
             }
         }
     }
+
+    /// Reports every TCP flow, in the order their first packets were read.
+    fn finish(mut self) -> PcapSummary {
+        let mut flows: Vec<TcpState> = std::mem::take(&mut self.flows)
+            .into_values()
+            .filter_map(|state| match state {
+                FlowState::Tcp(state) => Some(state),
+                FlowState::Udp => None,
+            })
+            .collect();
+        flows.sort_by_key(TcpState::order);
+        for state in flows {
+            let (start, flow) = state.into_event();
+            self.emit(start, Event::TcpFlow(flow));
+        }
+        self.summary
+    }
 }
 
 impl PcapSummary {
-    /// Counts one packet, and returns its payload when it is a UDP datagram to read as DNS.
-    fn record<'a>(
-        &mut self,
-        link: DataLink,
-        frame: &'a [u8],
-        flows: &mut HashSet<FlowKey>,
-        max_flows: usize,
-        iface: u32,
-    ) -> Option<(Endpoints, &'a [u8])> {
-        self.packets += 1;
-
-        // pcapng interfaces each have their own link type, so this is decided per packet.
-        let (link, packet) = match link::decode(link, frame) {
-            Frame::Sliced { link, packet } => (link, packet),
-            Frame::Opaque { link } => {
-                *self.protocols.entry(link).or_insert(0) += 1;
-                self.unsupported += 1;
-                return None;
-            }
-            Frame::Cut => {
-                self.malformed += 1;
-                return None;
-            }
-            Frame::UnsupportedLink => {
-                self.unsupported += 1;
-                return None;
-            }
-        };
-        if packet.stop_err.is_some() {
-            self.malformed += 1;
-        } else if match (&packet.net, &packet.transport) {
-            (None, _) => true,
-            (Some(LaxNetSlice::Ipv4(_) | LaxNetSlice::Ipv6(_)), None) => true,
-            (Some(_), _) => false,
-        } {
-            self.unsupported += 1;
-        }
-
-        let mut seen = |protocol| *self.protocols.entry(protocol).or_insert(0) += 1;
-
-        seen(link);
-        // A packet counts once per protocol, however many tags it carries.
-        if packet
-            .link_exts
-            .iter()
-            .any(|ext| matches!(ext, LaxLinkExtSlice::Vlan(_)))
-        {
-            seen(Protocol::Vlan);
-        }
-        if packet
-            .link_exts
-            .iter()
-            .any(|ext| matches!(ext, LaxLinkExtSlice::Macsec(_)))
-        {
-            seen(Protocol::Macsec);
-        }
-
-        let addresses = match &packet.net {
-            Some(LaxNetSlice::Ipv4(ip)) => {
-                seen(Protocol::Ipv4);
-                let header = ip.header();
-                Some((
-                    IpAddr::V4(header.source_addr()),
-                    IpAddr::V4(header.destination_addr()),
-                ))
-            }
-            Some(LaxNetSlice::Ipv6(ip)) => {
-                seen(Protocol::Ipv6);
-                let header = ip.header();
-                Some((
-                    IpAddr::V6(header.source_addr()),
-                    IpAddr::V6(header.destination_addr()),
-                ))
-            }
-            Some(LaxNetSlice::Arp(_)) => {
-                seen(Protocol::Arp);
-                None
-            }
-            None => None,
-        };
-
-        let mut dns_message = None;
-        let ports = match &packet.transport {
-            Some(TransportSlice::Tcp(tcp)) => {
-                seen(Protocol::Tcp);
-                Some((Transport::Tcp, tcp.source_port(), tcp.destination_port()))
-            }
-            Some(TransportSlice::Udp(udp)) => {
-                seen(Protocol::Udp);
-                if udp.source_port() == DNS_PORT || udp.destination_port() == DNS_PORT {
-                    dns_message = Some(udp.payload());
-                }
-                Some((Transport::Udp, udp.source_port(), udp.destination_port()))
-            }
-            Some(TransportSlice::Icmpv4(_)) => {
-                seen(Protocol::Icmpv4);
-                None
-            }
-            Some(TransportSlice::Icmpv6(_)) => {
-                seen(Protocol::Icmpv6);
-                None
-            }
-            Some(TransportSlice::Igmp(_)) => {
-                seen(Protocol::Igmp);
-                None
-            }
-            None => None,
-        };
-
-        let (Some((source, destination)), Some((transport, source_port, destination_port))) =
-            (addresses, ports)
-        else {
-            return None;
-        };
-        {
-            let key = FlowKey::new(
-                transport,
-                (source, source_port),
-                (destination, destination_port),
-            );
-            if flows.contains(&key) {
-                // Already tracked.
-            } else if flows.len() < max_flows {
-                flows.insert(key);
-                match transport {
-                    Transport::Tcp => self.tcp_flows += 1,
-                    Transport::Udp => self.udp_flows += 1,
-                }
-            } else {
-                self.flow_packets_dropped += 1;
-            }
-        }
-
-        // A DNS message is read on its own, so it is reported even when the flow table is full.
-        dns_message.map(|message| {
-            (
-                Endpoints {
-                    iface,
-                    src: source,
-                    sport: source_port,
-                    dst: destination,
-                    dport: destination_port,
-                },
-                message,
-            )
-        })
+    fn seen(&mut self, protocol: Protocol) {
+        *self.protocols.entry(protocol).or_insert(0) += 1;
     }
 }
 

@@ -8,8 +8,8 @@ reveal traces in network traffic and to make sure nobody can wipe them later.
 Pipeline: **capture → parse → detect → store (tamper-evident) → query (MCP)**.
 
 > **Status: early work in progress.** luminol can read a capture file, count its packets,
-> protocols and flows, and report the DNS messages in it as events. Other events, detection rules,
-> the tamper-evident store and the MCP server do not exist yet.
+> protocols and flows, and report the DNS messages and TCP connections in it as events. TLS
+> events, detection rules, the tamper-evident store and the MCP server do not exist yet.
 > See [What works today](#what-works-today) and [Milestones](#milestones).
 
 ## What it is designed to do
@@ -84,18 +84,20 @@ How the counts are defined:
 ### Events
 
 `luminol events` prints what it found in the capture as JSON, one object per line. Today that is
-DNS messages only:
+DNS messages and TCP connections:
 
 ```console
 $ cargo run -p luminol-cli -- events tests/fixtures/tcp_handshake_and_dns.pcap
 {"v":1,"seq":0,"ts":"2023-11-14T22:13:20.003000000Z","kind":"dns","iface":0,"src":"192.0.2.10","sport":53124,"dst":"192.0.2.53","dport":53,"id":6699,"response":false,"opcode":0,"rcode":0,"qdcount":1,"ancount":0,"questions":[{"name":"example.com","qtype":"A"}],"answers":[]}
 {"v":1,"seq":1,"ts":"2023-11-14T22:13:20.004000000Z","kind":"dns","iface":0,"src":"192.0.2.53","sport":53,"dst":"192.0.2.10","dport":53124,"id":6699,"response":true,"opcode":0,"rcode":0,"qdcount":1,"ancount":1,"questions":[{"name":"example.com","qtype":"A"}],"answers":[{"name":"example.com","rtype":"A","ttl":60,"data":"192.0.2.80"}]}
+{"v":1,"seq":2,"ts":"2023-11-14T22:13:20.000000000Z","kind":"tcp_flow","iface":0,"src":"192.0.2.10","sport":49152,"dst":"192.0.2.20","dport":443,"end":"2023-11-14T22:13:20.002000000Z","end_reason":"capture_ended","src_packets":2,"dst_packets":1,"src_bytes":0,"dst_bytes":0,"syn":true,"syn_ack":true,"established":true,"fin":false,"rst":null,"ssh_banner":null}
 ```
 
 Every line carries:
 
 - `v`, the schema version, and `seq`, the position of the line in the output, from zero and
-  without gaps.
+  without gaps. Lines are not in time order: a DNS message is written when it is read, and TCP
+  connections are written at the end of the capture, each with the time of its first packet.
 - `ts`, the capture time of the packet in UTC with nanoseconds. It is `null` when the capture
   gives no time, as pcapng simple packet blocks do.
 - `kind`, then `iface` (the pcapng interface, zero in a classic pcap), `src`, `sport`, `dst` and
@@ -112,7 +114,24 @@ How a `dns` event is produced:
   types outside a short list of names are written as `TYPE<number>`. The authority and
   additional sections are not read.
 
-Names come from the packet, so whoever sent the packet chose them. luminol treats them as data:
+How a `tcp_flow` event is produced:
+
+- There is one per tracked TCP flow, in the order the flows began. `ts` is the first packet of
+  the flow and `end` the last.
+- `src` is the side that sent the SYN. When the capture starts after the connection did, `syn`
+  is `false` and `src` is the side seen first, or the receiver of a SYN-ACK seen first.
+- `syn_ack` says the other side answered with a SYN-ACK, and `established` that `src` then
+  acknowledged it. `rst` names the side that sent the first RST. `end_reason` is `rst` if a RST
+  was seen, otherwise `fin` if a FIN was seen, otherwise `capture_ended`.
+- `src_bytes` and `dst_bytes` count the TCP payload bytes the capture holds. Retransmitted
+  bytes count again, and a short snapshot length makes the numbers smaller than what was sent.
+- `ssh_banner` is the first line `src` sent when it starts with `SSH-`, cut at 255 bytes
+  (`"ssh_banner_truncated": true`). Only the first segment with payload is looked at, and no
+  port is assumed. luminol sees that an SSH connection was opened; it cannot see whether a login
+  succeeded, because everything after the banner exchange is encrypted.
+
+Names and banners come from the packet, so whoever sent the packet chose them. luminol treats
+them as data:
 
 - Only printable ASCII is kept. Every other byte, the backslash itself, and a dot inside a DNS
   label are written as `\xNN`. An event is therefore always one line, the original bytes can be
@@ -133,20 +152,22 @@ What does not work yet:
   pcapng file, where each interface has its own link type, the packets of such an interface
   count as unsupported.
 - In pcapng files, the obsolete packet block (type 2) is skipped rather than read.
-- Flows have no timeouts and no TCP state tracking: a reused address and port pair counts as the
-  same flow.
+- Flows have no timeouts: a reused address and port pair counts as the same flow, so two
+  connections that reuse a pair are reported as one `tcp_flow`. Sequence numbers are not
+  checked, so a stray or forged segment changes a flow's flags and counts.
 - At most `--max-flows` flows are tracked (1,000,000 by default). Past that, packets of new
-  flows are counted on a `flow table full` line and the flow counts become a lower bound.
+  flows are counted on a `flow table full` line, the flow counts become a lower bound, and the
+  TCP flows that were not tracked produce no event.
 - IP fragments are counted as IPv4 or IPv6 and as unsupported; they are not reassembled.
 - DNS over TCP, multicast DNS (port 5353) and LLMNR (port 5355) are not read yet.
-- TLS handshakes and TCP flows produce no events yet.
+- TLS handshakes produce no events yet.
 - No detection rules run.
 
 ## Milestones
 
 | Version | Scope | Status |
 |---|---|---|
-| v0.1 | Offline pipeline: pcap → events (DNS, TLS handshake metadata, TCP flags and flows) → four rules (port scan, SSH brute-force pattern, suspicious DNS, PQ-readiness report) → JSONL → CLI summary | in progress: pcap and pcapng reading, packet, protocol and flow counts, and DNS events are done |
+| v0.1 | Offline pipeline: pcap → events (DNS, TLS handshake metadata, TCP flags and flows) → four rules (port scan, SSH brute-force pattern, suspicious DNS, PQ-readiness report) → JSONL → CLI summary | in progress: pcap and pcapng reading, packet, protocol and flow counts, and DNS and TCP flow events are done |
 | v0.2 | Tamper-evident store: hash chain, hybrid-signed batches, `luminol verify` | not started |
 | v0.3 | MCP server with a log-poisoning test suite and a short write-up | not started |
 | v0.4 | Benchmarks on public datasets, committed in `bench/` | not started |

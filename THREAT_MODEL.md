@@ -59,8 +59,8 @@ These are against A3 and are true of the code today.
   or by a number of compression jumps (32 per name). A compression pointer must lead to before
   the labels being read, which makes a pointer loop impossible. A message that breaks these
   rules produces no event and is counted.
-- **Text from packets is escaped before it is written.** DNS names are cut to 255 bytes and
-  written as printable ASCII: every other byte, the backslash and a dot inside a label become
+- **Text from packets is escaped before it is written.** DNS names and SSH banners are cut to
+  255 bytes and written as printable ASCII: every other byte, the backslash and a dot inside a label become
   `\xNN` (`crates/luminol-core/src/text.rs`). One event is always one line, and no name can
   forge an escape or a label boundary. This protects the format of the log. It does not stop a
   name from reading like an instruction; that is A2 and is addressed in v0.3.
@@ -70,10 +70,12 @@ These are against A3 and are true of the code today.
   counted; valid frames, and a valid pcapng file, with random bytes overwritten and the tail
   cut off never panic; the flow cap is never exceeded. `crates/luminol-parse/src/dns.rs` holds
   two: arbitrary bytes, and a valid response with bytes overwritten and the tail cut off, never
-  panic and give bounded, printable output. `crates/luminol-parse/tests/events.rs` holds one:
-  arbitrary payloads on port 53 are all counted and each event is one line of printable ASCII.
+  panic and give bounded, printable output. `crates/luminol-parse/tests/events.rs` holds two:
+  arbitrary payloads on port 53 are all counted and each event is one line of printable ASCII;
+  arbitrary TCP segments give exactly one event per tracked flow, and every segment is in a
+  tracked flow or counted as dropped.
   `crates/luminol-core/src/text.rs` holds one: escaping is reversible and its output is
-  printable. Inputs are randomly generated, 256 cases per property per run (64 for the one in
+  printable. Inputs are randomly generated, 256 cases per property per run (64 for those in
   `events.rs`). They are not a proof and not coverage-guided.
 
 ## Planned defences
@@ -110,7 +112,9 @@ document, before the matching milestone is called done.
   `flow_packets_dropped` and take no part in flow counts; that counter is packets, not flows,
   because telling the dropped flows apart would need the memory the cap protects. A crafted
   capture with more flows than the cap therefore makes later flows invisible, and the summary
-  says so. Memory used per tracked flow has not been measured yet. The other state is bounded:
+  says so. A tracked TCP flow holds its addresses, counters, flags and at most one
+  escaped SSH banner (up to 1,020 characters); memory used per tracked flow has not been
+  measured yet. The other state is bounded:
   one record buffer of at most 327,680 bytes and one counter per protocol luminol decodes.
 - **Record length is capped, and an oversized record ends the read.** luminol frames records
   itself and buffers one at a time: a packet record may hold at most 262,144 bytes (libpcap's
@@ -120,7 +124,12 @@ document, before the matching milestone is called done.
   there: the length may be corrupt, so the next record cannot be located reliably. An attacker
   who can insert such a record hides everything after it from luminol, though not silently.
 - **A flood of DNS messages is a flood of events.** Each DNS message becomes one event of
-  bounded size, and nothing limits how many a capture may hold.
+  bounded size, and nothing limits how many a capture may hold. TCP flow events are bounded by
+  the flow table.
+- **Flow tracking trusts the segments it sees.** Sequence numbers are not checked and flows
+  never time out, so a forged segment (a RST from a third party, for example) changes what a
+  `tcp_flow` event reports, and two connections that reuse an address and port pair are
+  reported as one.
 - **Dependencies are trusted.** The lints above cover luminol's own crates. `pcap-file` and
   `etherparse` do the byte-level decoding and are not covered by them; neither are `serde`,
   `serde_json` and `time`, which write the events and contain `unsafe` code of their own. In `pcap-file` 3.0.0 the

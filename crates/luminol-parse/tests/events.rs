@@ -30,7 +30,7 @@ const QUERY_FIELDS: &str = concat!(
 );
 
 #[test]
-fn emits_a_dns_event_for_the_query_and_one_for_its_answer() {
+fn emits_dns_events_as_they_are_read_and_the_tcp_flow_at_the_end() {
     let mut out = Vec::new();
     let summary = analyse_file(
         &common::fixture_path(common::TCP_HANDSHAKE_AND_DNS),
@@ -56,11 +56,119 @@ fn emits_a_dns_event_for_the_query_and_one_for_its_answer() {
                 r#""answers":[{"name":"example.com","rtype":"A","ttl":60,"data":"192.0.2.80"}]}"#,
             ),
             "\n",
+            // The flow began before the DNS messages: `seq` is the order of emission.
+            concat!(
+                r#"{"v":1,"seq":2,"ts":"2023-11-14T22:13:20.000000000Z","kind":"tcp_flow","#,
+                r#""iface":0,"src":"192.0.2.10","sport":49152,"dst":"192.0.2.20","dport":443,"#,
+                r#""end":"2023-11-14T22:13:20.002000000Z","end_reason":"capture_ended","#,
+                r#""src_packets":2,"dst_packets":1,"src_bytes":0,"dst_bytes":0,"#,
+                r#""syn":true,"syn_ack":true,"established":true,"fin":false,"rst":null,"#,
+                r#""ssh_banner":null}"#,
+            ),
+            "\n",
         ]
         .concat()
     );
     assert_eq!((summary.dns_events, summary.dns_unparsed), (2, 0));
     assert_eq!(summary.untimed_packets, 0);
+    assert_eq!(summary.tcp_flows, 1);
+}
+
+const CLIENT: [u8; 4] = common::CLIENT_V4;
+const SERVER: [u8; 4] = common::SERVER_V4;
+
+/// The values of one field in every `tcp_flow` line, as written.
+fn flow_field<'a>(lines: &'a [String], field: &str) -> Vec<&'a str> {
+    let key = format!(r#""{field}":"#);
+    lines
+        .iter()
+        .filter(|line| line.contains(r#""kind":"tcp_flow""#))
+        .map(|line| {
+            let rest = &line[line.find(&key).unwrap() + key.len()..];
+            &rest[..rest.find([',', '}']).unwrap()]
+        })
+        .collect()
+}
+
+#[test]
+fn reports_an_ssh_connection_with_its_banner_and_its_close() {
+    let client = (CLIENT, 40000);
+    let server = (SERVER, 22);
+    let capture = common::pcap(
+        DataLink::ETHERNET,
+        &[
+            common::tcp_frame(client, server, 100, "S", b""),
+            common::tcp_frame(server, client, 900, "SA", b""),
+            common::tcp_frame(client, server, 101, "A", b""),
+            common::tcp_frame(client, server, 101, "A", b"SSH-2.0-OpenSSH_9.6\r\n"),
+            common::tcp_frame(server, client, 901, "A", b"SSH-2.0-OpenSSH_9.6\r\n"),
+            common::tcp_frame(client, server, 122, "FA", b""),
+            common::tcp_frame(server, client, 922, "FA", b""),
+        ],
+    );
+
+    let (_, lines) = events(&capture, &Options::default());
+
+    assert_eq!(
+        lines,
+        [concat!(
+            r#"{"v":1,"seq":0,"ts":"2023-11-14T22:13:20.000000000Z","kind":"tcp_flow","#,
+            r#""iface":0,"src":"192.0.2.10","sport":40000,"dst":"192.0.2.20","dport":22,"#,
+            r#""end":"2023-11-14T22:13:20.006000000Z","end_reason":"fin","#,
+            r#""src_packets":4,"dst_packets":3,"src_bytes":21,"dst_bytes":21,"#,
+            r#""syn":true,"syn_ack":true,"established":true,"fin":true,"rst":null,"#,
+            r#""ssh_banner":"SSH-2.0-OpenSSH_9.6"}"#,
+        )]
+    );
+}
+
+#[test]
+fn reports_flows_in_the_order_their_first_packets_were_read() {
+    // Three probes: one refused, one left unanswered, one accepted and then reset.
+    let scanner = |port| (CLIENT, port);
+    let capture = common::pcap(
+        DataLink::ETHERNET,
+        &[
+            common::tcp_frame(scanner(50001), (SERVER, 23), 1, "S", b""),
+            common::tcp_frame(scanner(50002), (SERVER, 25), 1, "S", b""),
+            common::tcp_frame((SERVER, 23), scanner(50001), 0, "RA", b""),
+            common::tcp_frame(scanner(50003), (SERVER, 80), 1, "S", b""),
+            common::tcp_frame((SERVER, 80), scanner(50003), 7, "SA", b""),
+            common::tcp_frame(scanner(50003), (SERVER, 80), 2, "R", b""),
+        ],
+    );
+
+    let (summary, lines) = events(&capture, &Options::default());
+
+    assert_eq!(summary.tcp_flows, 3);
+    assert_eq!(flow_field(&lines, "dport"), ["23", "25", "80"]);
+    assert_eq!(flow_field(&lines, "syn"), ["true", "true", "true"]);
+    assert_eq!(flow_field(&lines, "syn_ack"), ["false", "false", "true"]);
+    assert_eq!(
+        flow_field(&lines, "established"),
+        ["false", "false", "false"]
+    );
+    assert_eq!(flow_field(&lines, "rst"), [r#""dst""#, "null", r#""src""#]);
+    assert_eq!(
+        flow_field(&lines, "end_reason"),
+        [r#""rst""#, r#""capture_ended""#, r#""rst""#]
+    );
+}
+
+#[test]
+fn a_flow_that_was_not_tracked_gives_no_event() {
+    let capture = common::pcap(
+        DataLink::ETHERNET,
+        &[
+            common::tcp_frame((CLIENT, 50001), (SERVER, 23), 1, "S", b""),
+            common::tcp_frame((CLIENT, 50002), (SERVER, 25), 1, "S", b""),
+        ],
+    );
+
+    let (summary, lines) = events(&capture, &Options { max_flows: 1 });
+
+    assert_eq!(flow_field(&lines, "dport"), ["23"]);
+    assert_eq!((summary.tcp_flows, summary.flow_packets_dropped), (1, 1));
 }
 
 #[test]
@@ -184,6 +292,7 @@ fn still_reports_dns_when_the_flow_table_is_full() {
     let (summary, lines) = events(&capture, &Options { max_flows: 0 });
 
     assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains(r#""kind":"dns""#));
     assert_eq!(summary.flow_packets_dropped, 1);
     assert_eq!(summary.udp_flows, 0);
 }
@@ -214,6 +323,51 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
     #[test]
+    fn every_tracked_tcp_flow_gives_exactly_one_event(
+        segments in prop::collection::vec(
+            (any::<bool>(), 0u16..4, 0u16..3, 0u8..16, prop::collection::vec(any::<u8>(), 0..12)),
+            0..40,
+        ),
+        max_flows in 0usize..8,
+    ) {
+        let frames: Vec<_> = segments
+            .iter()
+            .map(|(from_client, client_port, server_port, flags, payload)| {
+                let client = (CLIENT, 50000 + client_port);
+                let server = (SERVER, 20 + server_port);
+                let (from, to) = if *from_client { (client, server) } else { (server, client) };
+                let flags: String = "SAFR"
+                    .chars()
+                    .enumerate()
+                    .filter(|(bit, _)| flags & (1 << bit) != 0)
+                    .map(|(_, flag)| flag)
+                    .collect();
+                common::tcp_frame(from, to, 1, &flags, payload)
+            })
+            .collect();
+        let capture = common::pcap(DataLink::ETHERNET, &frames);
+
+        let (summary, lines) = events(&capture, &Options { max_flows });
+
+        prop_assert_eq!(lines.len() as u64, summary.tcp_flows);
+        prop_assert!(summary.tcp_flows <= max_flows as u64);
+        let mut packets = 0;
+        for (seq, line) in lines.iter().enumerate() {
+            prop_assert!(line.bytes().all(|byte| matches!(byte, b' '..=b'~')));
+            let prefix = format!(r#"{{"v":1,"seq":{seq},"#);
+            prop_assert!(line.starts_with(&prefix));
+            prop_assert!(line.contains(r#""kind":"tcp_flow""#));
+        }
+        for field in ["src_packets", "dst_packets"] {
+            for count in flow_field(&lines, field) {
+                packets += count.parse::<u64>().unwrap();
+            }
+        }
+        // Every packet belongs to one tracked flow or is counted as dropped.
+        prop_assert_eq!(packets + summary.flow_packets_dropped, frames.len() as u64);
+    }
+
+    #[test]
     fn arbitrary_port_53_payloads_are_all_counted_and_give_one_clean_line_each(
         payloads in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..120), 1..8),
     ) {
@@ -228,6 +382,7 @@ proptest! {
         prop_assert_eq!(summary.dns_events + summary.dns_unparsed, payloads.len() as u64);
         prop_assert_eq!(lines.len() as u64, summary.dns_events);
         for (seq, line) in lines.iter().enumerate() {
+            prop_assert!(line.contains(r#""kind":"dns""#));
             prop_assert!(line.bytes().all(|byte| matches!(byte, b' '..=b'~')));
             let prefix = format!(r#"{{"v":1,"seq":{seq},"#);
             prop_assert!(line.starts_with(&prefix));

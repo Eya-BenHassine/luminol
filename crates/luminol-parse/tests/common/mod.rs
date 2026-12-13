@@ -122,6 +122,38 @@ pub fn udp_frame(source_port: u16, destination_port: u16, payload: &[u8]) -> Vec
     })
 }
 
+/// A TCP segment between two IPv4 endpoints, in an Ethernet frame. `flags` lists the flags to
+/// set by their initials: S, A, F, R.
+pub fn tcp_frame(
+    from: ([u8; 4], u16),
+    to: ([u8; 4], u16),
+    sequence: u32,
+    flags: &str,
+    payload: &[u8],
+) -> Vec<u8> {
+    let (source_mac, destination_mac) = if from.0 == CLIENT_V4 {
+        (CLIENT_MAC, SERVER_MAC)
+    } else {
+        (SERVER_MAC, CLIENT_MAC)
+    };
+    let mut builder = PacketBuilder::ethernet2(source_mac, destination_mac)
+        .ipv4(from.0, to.0, 64)
+        .tcp(from.1, to.1, sequence, 64240);
+    if flags.contains('S') {
+        builder = builder.syn();
+    }
+    if flags.contains('A') {
+        builder = builder.ack(1);
+    }
+    if flags.contains('F') {
+        builder = builder.fin();
+    }
+    if flags.contains('R') {
+        builder = builder.rst();
+    }
+    build(|out| builder.write(out, payload).unwrap())
+}
+
 /// One TCP three-way handshake and one DNS query with its answer: 5 packets, 1 TCP flow,
 /// 1 UDP flow.
 pub fn tcp_handshake_and_dns_frames() -> Vec<Vec<u8>> {

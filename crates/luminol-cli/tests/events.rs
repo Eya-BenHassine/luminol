@@ -29,7 +29,7 @@ fn events_prints_one_json_object_per_line() {
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 2);
+    assert_eq!(lines.len(), 3);
     assert_eq!(
         lines[0],
         concat!(
@@ -40,6 +40,7 @@ fn events_prints_one_json_object_per_line() {
         )
     );
     assert!(lines[1].starts_with(r#"{"v":1,"seq":1,"#));
+    assert!(lines[2].contains(r#""kind":"tcp_flow""#));
     assert!(stdout.ends_with('\n'));
     assert!(output.stderr.is_empty());
 }
