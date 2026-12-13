@@ -28,16 +28,24 @@ pub fn escape(bytes: &[u8], cap: usize) -> Untrusted {
     let kept = bytes.get(..cap).unwrap_or(bytes);
     let mut text = String::with_capacity(kept.len());
     for &byte in kept {
-        if matches!(byte, b' '..=b'~') && byte != b'\\' {
-            text.push(char::from(byte));
-        } else {
-            // Writing to a String cannot fail.
-            let _ = write!(text, "\\x{byte:02X}");
-        }
+        push_escaped(&mut text, byte, &[]);
     }
     Untrusted {
         text,
         truncated: bytes.len() > cap,
+    }
+}
+
+/// Appends one byte to `text` the way [`escape`] does, also escaping the bytes in `reserved`.
+///
+/// A caller that joins several values with a separator reserves the separator, so that it
+/// cannot be confused with the same byte inside a value: a dot inside a DNS label, for example.
+pub fn push_escaped(text: &mut String, byte: u8, reserved: &[u8]) {
+    if matches!(byte, b' '..=b'~') && byte != b'\\' && !reserved.contains(&byte) {
+        text.push(char::from(byte));
+    } else {
+        // Writing to a String cannot fail.
+        let _ = write!(text, "\\x{byte:02X}");
     }
 }
 
@@ -79,6 +87,15 @@ mod tests {
         // The four input bytes `\x41` must not come out looking like an escaped "A".
         assert_eq!(escape(b"\\x41", 255).text, "\\x5Cx41");
         assert_eq!(unescape(&escape(b"\\x41", 255).text), b"\\x41");
+    }
+
+    #[test]
+    fn escapes_reserved_bytes_on_request() {
+        let mut text = String::new();
+        for &byte in b"a.b" {
+            push_escaped(&mut text, byte, b".");
+        }
+        assert_eq!(text, "a\\x2Eb");
     }
 
     #[test]

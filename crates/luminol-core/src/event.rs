@@ -73,6 +73,10 @@ pub struct Dns {
     pub response: bool,
     pub opcode: u8,
     pub rcode: u8,
+    /// Entries the header announces in the question and answer sections. `questions` and
+    /// `answers` hold fewer when luminol's own limit on entries per message cut them.
+    pub qdcount: u16,
+    pub ancount: u16,
     pub questions: Vec<DnsQuestion>,
     pub answers: Vec<DnsAnswer>,
 }
@@ -113,9 +117,11 @@ pub struct TlsClientHello {
     #[serde(skip_serializing_if = "is_false")]
     pub sni_truncated: bool,
     /// The `supported_groups` extension, in the client's order of preference.
-    pub groups: Vec<Group>,
+    pub supported_groups: Vec<Group>,
     /// Groups the client sent a key share for.
-    pub key_shares: Vec<Group>,
+    pub key_share_groups: Vec<Group>,
+    /// TCP segments the hello was spread over.
+    pub segments: u32,
 }
 
 /// What a TLS server chose. `src` is the server.
@@ -129,7 +135,7 @@ pub struct TlsServerHello {
     pub hello_retry_request: bool,
     /// The key exchange group from the `key_share` extension. `None` before TLS 1.3, where the
     /// group travels in a later message.
-    pub group: Option<Group>,
+    pub selected_group: Option<Group>,
 }
 
 /// A stream that started a TLS handshake whose hello could not be read in full. `src` is the
@@ -138,9 +144,19 @@ pub struct TlsServerHello {
 pub struct TlsIncomplete {
     #[serde(flatten)]
     pub endpoints: Endpoints,
+    pub direction: HelloDirection,
     pub reason: IncompleteReason,
     /// Handshake bytes collected before giving up.
-    pub buffered: u32,
+    pub bytes_buffered: u32,
+}
+
+/// Which hello a stream was carrying. The client is the side that opened the connection, or
+/// the side seen first when the capture starts after the connection did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HelloDirection {
+    ClientToServer,
+    ServerToClient,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -158,13 +174,15 @@ pub enum IncompleteReason {
     ParseError,
 }
 
-/// One TCP connection, reported when the capture ends. The record's `ts` is its first packet.
+/// One TCP connection, reported when the capture ends. The record's `ts` is its first packet,
+/// so there is no separate start field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TcpFlow {
     #[serde(flatten)]
     pub endpoints: Endpoints,
     /// Time of the last packet.
-    pub end_ts: Option<Timestamp>,
+    pub end: Option<Timestamp>,
+    pub end_reason: EndReason,
     pub src_packets: u64,
     pub dst_packets: u64,
     /// TCP payload bytes, retransmissions included.
@@ -184,6 +202,17 @@ pub struct TcpFlow {
     pub ssh_banner: Option<String>,
     #[serde(skip_serializing_if = "is_false")]
     pub ssh_banner_truncated: bool,
+}
+
+/// Why luminol stopped following a flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndReason {
+    /// A FIN was seen and no RST.
+    Fin,
+    Rst,
+    /// The capture stops while the connection is still open.
+    CaptureEnded,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -286,12 +315,13 @@ mod tests {
             supported_versions: vec![tls_version_name(0x0a0a), tls_version_name(0x0304)],
             sni: Some(sni.text),
             sni_truncated: sni.truncated,
-            groups: vec![
+            supported_groups: vec![
                 Group::from_id(0x0a0a),
                 Group::from_id(4588),
                 Group::from_id(29),
             ],
-            key_shares: vec![Group::from_id(4588)],
+            key_share_groups: vec![Group::from_id(4588)],
+            segments: 2,
         }
     }
 
@@ -306,6 +336,8 @@ mod tests {
                 response: true,
                 opcode: 0,
                 rcode: 0,
+                qdcount: 1,
+                ancount: 2,
                 questions: vec![DnsQuestion {
                     name: "example.com".to_owned(),
                     truncated: false,
@@ -337,7 +369,7 @@ mod tests {
             concat!(
                 r#"{"v":1,"seq":0,"ts":"2023-11-14T22:13:20.000000007Z","kind":"dns","#,
                 r#""iface":0,"src":"192.0.2.10","sport":53124,"dst":"192.0.2.53","dport":53,"#,
-                r#""id":4660,"response":true,"opcode":0,"rcode":0,"#,
+                r#""id":4660,"response":true,"opcode":0,"rcode":0,"qdcount":1,"ancount":2,"#,
                 r#""questions":[{"name":"example.com","qtype":"A"}],"#,
                 r#""answers":[{"name":"example.com","rtype":"A","ttl":300,"data":"192.0.2.80"},"#,
                 r#"{"name":"example.com","rtype":"HTTPS","ttl":60,"data":null}]}"#,
@@ -361,9 +393,9 @@ mod tests {
                 r#""iface":0,"src":"192.0.2.10","sport":50000,"dst":"192.0.2.20","dport":443,"#,
                 r#""legacy_version":"TLS1.2","supported_versions":["0x0A0A","TLS1.3"],"#,
                 r#""sni":"example.com","#,
-                r#""groups":[{"id":2570,"name":null},{"id":4588,"name":"X25519MLKEM768"},"#,
+                r#""supported_groups":[{"id":2570,"name":null},{"id":4588,"name":"X25519MLKEM768"},"#,
                 r#"{"id":29,"name":"x25519"}],"#,
-                r#""key_shares":[{"id":4588,"name":"X25519MLKEM768"}]}"#,
+                r#""key_share_groups":[{"id":4588,"name":"X25519MLKEM768"}],"segments":2}"#,
                 "\n"
             )
         );
@@ -384,7 +416,7 @@ mod tests {
                 },
                 version: tls_version_name(0x0304),
                 hello_retry_request: true,
-                group: Some(Group::from_id(23)),
+                selected_group: Some(Group::from_id(23)),
             }),
         );
 
@@ -394,7 +426,7 @@ mod tests {
                 r#"{"v":1,"seq":4,"ts":null,"kind":"tls_server_hello","#,
                 r#""iface":1,"src":"2001:db8::20","sport":443,"dst":"2001:db8::10","dport":50000,"#,
                 r#""version":"TLS1.3","hello_retry_request":true,"#,
-                r#""group":{"id":23,"name":"secp256r1"}}"#,
+                r#""selected_group":{"id":23,"name":"secp256r1"}}"#,
                 "\n"
             )
         );
@@ -407,8 +439,9 @@ mod tests {
             ts(1, 0),
             Event::TlsIncomplete(TlsIncomplete {
                 endpoints: v4(0, [192, 0, 2, 10], 50000, [192, 0, 2, 20], 443),
+                direction: HelloDirection::ClientToServer,
                 reason: IncompleteReason::CapExceeded,
-                buffered: 16384,
+                bytes_buffered: 16384,
             }),
         );
 
@@ -417,7 +450,7 @@ mod tests {
             concat!(
                 r#"{"v":1,"seq":5,"ts":"1970-01-01T00:00:01.000000000Z","kind":"tls_incomplete","#,
                 r#""iface":0,"src":"192.0.2.10","sport":50000,"dst":"192.0.2.20","dport":443,"#,
-                r#""reason":"cap_exceeded","buffered":16384}"#,
+                r#""direction":"client_to_server","reason":"cap_exceeded","bytes_buffered":16384}"#,
                 "\n"
             )
         );
@@ -456,7 +489,8 @@ mod tests {
             ts(10, 0),
             Event::TcpFlow(TcpFlow {
                 endpoints: v4(0, [192, 0, 2, 10], 40000, [192, 0, 2, 22], 22),
-                end_ts: ts(12, 500_000_000),
+                end: ts(12, 500_000_000),
+                end_reason: EndReason::Rst,
                 src_packets: 6,
                 dst_packets: 5,
                 src_bytes: 21,
@@ -476,7 +510,7 @@ mod tests {
             concat!(
                 r#"{"v":1,"seq":6,"ts":"1970-01-01T00:00:10.000000000Z","kind":"tcp_flow","#,
                 r#""iface":0,"src":"192.0.2.10","sport":40000,"dst":"192.0.2.22","dport":22,"#,
-                r#""end_ts":"1970-01-01T00:00:12.500000000Z","#,
+                r#""end":"1970-01-01T00:00:12.500000000Z","end_reason":"rst","#,
                 r#""src_packets":6,"dst_packets":5,"src_bytes":21,"dst_bytes":41,"#,
                 r#""syn":true,"syn_ack":true,"established":true,"fin":false,"rst":"dst","#,
                 r#""ssh_banner":"SSH-2.0-OpenSSH_9.6"}"#,
@@ -504,8 +538,8 @@ mod tests {
     #[test]
     fn a_long_name_is_cut_and_flagged() {
         let mut hello = client_hello(&[b'a'; 300]);
-        hello.groups.clear();
-        hello.key_shares.clear();
+        hello.supported_groups.clear();
+        hello.key_share_groups.clear();
 
         let text = line(&Record::new(0, None, Event::TlsClientHello(hello)));
 
