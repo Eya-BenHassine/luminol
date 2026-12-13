@@ -15,3 +15,7 @@ workspace = true
 [[bin]]
 name = "luminol"
 path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+luminol-parse.workspace = true

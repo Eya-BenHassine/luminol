@@ -1,0 +1,272 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::fs;
+
+use luminol_parse::{ParseError, PcapSummary, Protocol, summarise, summarise_file};
+use pcap_file::DataLink;
+use proptest::prelude::*;
+
+/// Set to rewrite `tests/fixtures/` from the generator instead of checking it.
+const REGENERATE: &str = "LUMINOL_REGEN_FIXTURES";
+
+fn counts(entries: &[(Protocol, u64)]) -> BTreeMap<Protocol, u64> {
+    entries.iter().copied().collect()
+}
+
+#[test]
+fn committed_fixtures_match_the_generator() {
+    for (name, expected) in common::fixtures() {
+        let path = common::fixture_path(name);
+        if std::env::var_os(REGENERATE).is_some() {
+            fs::write(&path, &expected).unwrap();
+        }
+        let committed = fs::read(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+        assert!(
+            committed == expected,
+            "{name} differs from the generator; rerun with {REGENERATE}=1 if the change is meant"
+        );
+    }
+}
+
+#[test]
+fn summarises_tcp_handshake_and_dns() {
+    let summary = summarise_file(&common::fixture_path(common::TCP_HANDSHAKE_AND_DNS)).unwrap();
+
+    assert_eq!(
+        summary,
+        PcapSummary {
+            packets: 5,
+            malformed: 0,
+            unsupported: 0,
+            protocols: counts(&[
+                (Protocol::Ethernet, 5),
+                (Protocol::Ipv4, 5),
+                (Protocol::Tcp, 3),
+                (Protocol::Udp, 2),
+            ]),
+            tcp_flows: 1,
+            udp_flows: 1,
+            truncated: false,
+        }
+    );
+}
+
+#[test]
+fn summarises_mixed_traffic_with_unsupported_and_malformed_frames() {
+    let summary = summarise_file(&common::fixture_path(common::MIXED_V6_ARP)).unwrap();
+
+    assert_eq!(
+        summary,
+        PcapSummary {
+            packets: 12,
+            malformed: 2,
+            unsupported: 2,
+            protocols: counts(&[
+                (Protocol::Ethernet, 11),
+                (Protocol::Arp, 1),
+                (Protocol::Ipv4, 6),
+                (Protocol::Ipv6, 2),
+                (Protocol::Icmpv4, 2),
+                (Protocol::Tcp, 3),
+                (Protocol::Udp, 2),
+            ]),
+            tcp_flows: 2,
+            udp_flows: 1,
+            truncated: false,
+        }
+    );
+}
+
+#[test]
+fn prints_a_stable_report() {
+    let summary = summarise_file(&common::fixture_path(common::MIXED_V6_ARP)).unwrap();
+
+    assert_eq!(
+        summary.to_string(),
+        "\
+packets:     12
+malformed:   2
+unsupported: 2
+protocols:
+  Ethernet 11
+  ARP      1
+  IPv4     6
+  IPv6     2
+  ICMPv4   2
+  TCP      3
+  UDP      2
+flows:
+  TCP      2
+  UDP      1
+"
+    );
+}
+
+fn summarise_frames(frames: &[Vec<u8>]) -> PcapSummary {
+    summarise(common::pcap(DataLink::ETHERNET, frames).as_slice()).unwrap()
+}
+
+#[test]
+fn counts_a_frame_shorter_than_its_ethernet_header_as_malformed() {
+    let summary = summarise_frames(&[common::runt_frame()]);
+
+    assert_eq!((summary.malformed, summary.unsupported), (1, 0));
+    assert!(summary.protocols.is_empty());
+}
+
+#[test]
+fn counts_a_cut_ip_header_as_malformed_and_keeps_the_ethernet_count() {
+    let summary = summarise_frames(&[common::cut_ipv4_frame()]);
+
+    assert_eq!((summary.malformed, summary.unsupported), (1, 0));
+    assert_eq!(summary.protocols, counts(&[(Protocol::Ethernet, 1)]));
+}
+
+#[test]
+fn counts_an_unknown_ethertype_as_unsupported() {
+    let summary = summarise_frames(&[common::lldp_frame()]);
+
+    assert_eq!((summary.malformed, summary.unsupported), (0, 1));
+    assert_eq!(summary.protocols, counts(&[(Protocol::Ethernet, 1)]));
+}
+
+#[test]
+fn counts_an_unknown_ip_protocol_as_unsupported() {
+    let summary = summarise_frames(&[common::gre_frame()]);
+
+    assert_eq!((summary.malformed, summary.unsupported), (0, 1));
+    assert_eq!(
+        summary.protocols,
+        counts(&[(Protocol::Ethernet, 1), (Protocol::Ipv4, 1)])
+    );
+    assert_eq!(summary.tcp_flows + summary.udp_flows, 0);
+}
+
+#[test]
+fn counts_decoded_arp_as_neither_malformed_nor_unsupported() {
+    let frames = common::mixed_v6_arp_frames();
+    let summary = summarise_frames(&frames[..1]);
+
+    assert_eq!((summary.malformed, summary.unsupported), (0, 0));
+    assert_eq!(
+        summary.protocols,
+        counts(&[(Protocol::Ethernet, 1), (Protocol::Arp, 1)])
+    );
+}
+
+#[test]
+fn reports_a_truncated_final_record() {
+    let mut bytes = common::pcap(DataLink::ETHERNET, &common::tcp_handshake_and_dns_frames());
+    bytes.truncate(bytes.len() - 5);
+
+    let summary = summarise(bytes.as_slice()).unwrap();
+
+    assert_eq!(summary.packets, 4);
+    assert!(summary.truncated);
+}
+
+#[test]
+fn accepts_a_capture_without_packets() {
+    let bytes = common::pcap(DataLink::ETHERNET, &[]);
+
+    assert_eq!(summarise(bytes.as_slice()).unwrap(), PcapSummary::default());
+}
+
+#[test]
+fn rejects_pcapng() {
+    let mut bytes = vec![0x0a, 0x0d, 0x0d, 0x0a];
+    bytes.extend_from_slice(&[0; 28]);
+
+    assert!(matches!(
+        summarise(bytes.as_slice()),
+        Err(ParseError::PcapNgUnsupported)
+    ));
+}
+
+#[test]
+fn rejects_link_types_other_than_ethernet() {
+    let bytes = common::pcap(DataLink::LINUX_SLL, &[]);
+
+    let err = summarise(bytes.as_slice()).unwrap_err();
+
+    assert!(
+        matches!(&err, ParseError::UnsupportedLinkType(name) if name == "LINUX_SLL"),
+        "{err}"
+    );
+}
+
+#[test]
+fn rejects_input_that_is_not_a_pcap() {
+    for bytes in [&b""[..], &b"short"[..], &[0x42; 64][..]] {
+        assert!(matches!(
+            summarise(bytes),
+            Err(ParseError::InvalidHeader(_))
+        ));
+    }
+}
+
+#[test]
+fn reports_a_missing_file_as_an_io_error() {
+    let err = summarise_file(&common::fixture_path("does_not_exist.pcap")).unwrap_err();
+
+    assert!(matches!(err, ParseError::Io(_)));
+}
+
+/// A valid frame from the fixtures with some bytes overwritten and the tail cut off, so that the
+/// input reaches the inner header parsers instead of failing at the first length check.
+fn damaged_frame() -> impl Strategy<Value = Vec<u8>> {
+    let frames: Vec<Vec<u8>> = common::tcp_handshake_and_dns_frames()
+        .into_iter()
+        .chain(common::mixed_v6_arp_frames())
+        .collect();
+
+    (
+        prop::sample::select(frames),
+        prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 0..8),
+        any::<prop::sample::Index>(),
+    )
+        .prop_map(|(mut frame, edits, cut)| {
+            for (position, value) in edits {
+                let position = position.index(frame.len());
+                frame[position] = value;
+            }
+            frame.truncate(cut.index(frame.len() + 1));
+            frame
+        })
+}
+
+proptest! {
+    #[test]
+    fn arbitrary_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
+        let _ = summarise(bytes.as_slice());
+    }
+
+    #[test]
+    fn arbitrary_frames_never_panic_and_are_all_counted(
+        frames in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..128), 0..16),
+    ) {
+        let summary = summarise(common::pcap(DataLink::ETHERNET, &frames).as_slice()).unwrap();
+
+        prop_assert_eq!(summary.packets, frames.len() as u64);
+        prop_assert!(!summary.truncated);
+    }
+
+    #[test]
+    fn damaged_frames_never_panic_and_are_all_counted(
+        frames in prop::collection::vec(damaged_frame(), 0..16),
+    ) {
+        let summary = summarise(common::pcap(DataLink::ETHERNET, &frames).as_slice()).unwrap();
+
+        prop_assert_eq!(summary.packets, frames.len() as u64);
+        prop_assert!(summary.malformed + summary.unsupported <= summary.packets);
+        prop_assert!(summary.tcp_flows + summary.udp_flows <= summary.packets);
+    }
+}

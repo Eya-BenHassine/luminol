@@ -7,8 +7,9 @@ network traffic and to make sure nobody can wipe them later.
 
 Pipeline: **capture → parse → detect → store (tamper-evident) → query (MCP)**.
 
-> **Status: early work in progress.** The workspace is set up and nothing below is implemented yet.
-> See [Milestones](#milestones) for what exists today.
+> **Status: early work in progress.** luminol can read a pcap file and count its packets, protocols
+> and flows. Events, detection rules, the tamper-evident store and the MCP server do not exist yet.
+> See [What works today](#what-works-today) and [Milestones](#milestones).
 
 ## What makes it different
 
@@ -32,11 +33,58 @@ machines you own. Live capture is planned as an opt-in feature, to be used only 
 or are authorised to monitor. luminol does not and will not include features for capturing other
 people's traffic, bypassing encryption, or attacking hosts.
 
+## What works today
+
+`luminol summary` reads a capture file and prints how many packets it holds, which protocol
+headers were decoded, and how many TCP and UDP flows it contains:
+
+```console
+$ cargo run -p luminol-cli -- summary tests/fixtures/tcp_handshake_and_dns.pcap
+packets:     5
+malformed:   0
+unsupported: 0
+protocols:
+  Ethernet 5
+  IPv4     5
+  TCP      3
+  UDP      2
+flows:
+  TCP      1
+  UDP      1
+```
+
+How the counts are defined:
+
+- A protocol is counted only when its header was actually decoded: Ethernet, VLAN, MACsec, ARP,
+  IPv4, IPv6, ICMPv4, ICMPv6, IGMP, TCP, UDP. Nothing is guessed from port numbers.
+- A flow is a TCP or UDP conversation between two address and port pairs. Both directions count
+  as one flow.
+- A packet is **malformed** when its bytes do not parse: a header is cut short or carries an
+  invalid value. Headers decoded before the error are still counted.
+- A packet is **unsupported** when it is well formed but carries something luminol does not
+  decode yet: an unknown EtherType, an IP protocol other than TCP, UDP, ICMP or IGMP, or an IP
+  fragment. A packet is never both malformed and unsupported.
+- If the file ends inside a record, luminol prints a warning and reports the records before it.
+
+The two captures in `tests/fixtures/` are hand-made by the test suite, which also checks that the
+committed files match what it generates. They contain no real traffic.
+
+What does not work yet:
+
+- **pcapng files** are rejected with a clear error. Wireshark saves pcapng by default; until
+  support lands, save as "Wireshark/tcpdump/... - pcap" or convert with `editcap -F pcap`.
+- **Link types other than Ethernet** are rejected, including Linux cooked captures
+  (`tcpdump -i any`).
+- Flows have no timeouts and no TCP state tracking: a reused address and port pair counts as the
+  same flow. One key per flow is kept in memory.
+- IP fragments are counted as IPv4 or IPv6 and as unsupported; they are not reassembled.
+- No events are produced and no detection rules run.
+
 ## Milestones
 
 | Version | Scope | Status |
 |---|---|---|
-| v0.1 | Offline pipeline: pcap → events (DNS, TLS handshake metadata, TCP flags and flows) → four rules (port scan, SSH brute-force pattern, suspicious DNS, PQ-readiness report) → JSONL → CLI summary | in progress |
+| v0.1 | Offline pipeline: pcap → events (DNS, TLS handshake metadata, TCP flags and flows) → four rules (port scan, SSH brute-force pattern, suspicious DNS, PQ-readiness report) → JSONL → CLI summary | in progress: pcap reading and packet, protocol and flow counts are done |
 | v0.2 | Tamper-evident store: hash chain, hybrid-signed batches, `luminol verify` | not started |
 | v0.3 | MCP server with a log-poisoning test suite and a short write-up | not started |
 | v0.4 | Benchmarks on public datasets, committed in `bench/` | not started |
