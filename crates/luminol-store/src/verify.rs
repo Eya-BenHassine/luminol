@@ -162,10 +162,12 @@ pub fn verify(dir: &Path, checkpoint: Option<&Checkpoint>) -> io::Result<Outcome
         }
     }
     state.segment = None;
-    if let Some(broken) = state.end() {
+    // A segment that was renamed both ends the chain early and leaves a stray file; the stray
+    // file is the better explanation, so it is checked first.
+    if let Some(broken) = stray_segments(dir, &state)? {
         return Ok(Outcome::Broken(broken));
     }
-    if let Some(broken) = stray_segments(dir, &state)? {
+    if let Some(broken) = state.end() {
         return Ok(Outcome::Broken(broken));
     }
     Ok(Outcome::Intact(state.verified()))

@@ -408,6 +408,8 @@ name = "luminol-store"
 version = "0.1.0"
 dependencies = [
  "getrandom",
+ "peak_alloc",
+ "proptest",
  "serde",
  "serde_json",
  "sha2",
