@@ -46,6 +46,7 @@ pub const IP_FRAGMENTS: &str = "ip_fragments.pcap";
 pub const TLS13_PQ_SPLIT: &str = "tls13_pq_split.pcap";
 pub const TLS13_CLASSICAL: &str = "tls13_classical.pcap";
 pub const TLS13_HRR: &str = "tls13_hrr.pcap";
+pub const TLS13_HRR_PQ: &str = "tls13_hrr_pq.pcap";
 pub const TLS_INCOMPLETE: &str = "tls_incomplete.pcap";
 pub const TLS13_RECORD_FRAGMENTS: &str = "tls13_record_fragments.pcap";
 
@@ -81,6 +82,10 @@ pub fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
             pcap(DataLink::ETHERNET, &tls13_classical_frames()),
         ),
         (TLS13_HRR, pcap(DataLink::ETHERNET, &tls13_hrr_frames())),
+        (
+            TLS13_HRR_PQ,
+            pcap(DataLink::ETHERNET, &tls13_hrr_pq_frames()),
+        ),
         (
             TLS_INCOMPLETE,
             pcap(DataLink::ETHERNET, &tls_incomplete_frames()),
@@ -899,16 +904,59 @@ pub fn tls13_classical_frames() -> Vec<Vec<u8>> {
 /// X25519 only, and the server answers with a HelloRetryRequest for secp256r1: the client
 /// offered a post-quantum group and the server chose a classical one.
 pub fn tls13_hrr_frames() -> Vec<Vec<u8>> {
+    retried_handshake(
+        49202,
+        b"hrr.example.com",
+        SECP256R1,
+        SECP256R1_SHARE,
+        SECP256R1_SHARE,
+    )
+}
+
+/// The same opening as [`tls13_hrr_frames`], but the HelloRetryRequest asks for
+/// X25519MLKEM768 and the second round completes with it. Only the second ClientHello carries
+/// a post-quantum key share, so a tool that reads the first round alone takes the connection
+/// for classical.
+pub fn tls13_hrr_pq_frames() -> Vec<Vec<u8>> {
+    retried_handshake(
+        49205,
+        b"hrr-pq.example.com",
+        X25519_MLKEM768,
+        X25519_MLKEM768_CLIENT_SHARE,
+        X25519_MLKEM768_SERVER_SHARE,
+    )
+}
+
+/// A handshake that opens with an X25519 key share and is retried with `group`. A second
+/// ClientHello longer than one segment holds is cut after 1200 bytes.
+fn retried_handshake(
+    client_port: u16,
+    sni: &[u8],
+    group: u16,
+    client_share: usize,
+    server_share: usize,
+) -> Vec<Vec<u8>> {
     let hello = |key_share| {
         client_hello(&ClientHelloSpec {
-            sni: Some(b"hrr.example.com"),
+            sni: Some(sni),
             groups: &[X25519_MLKEM768, X25519, SECP256R1],
             key_shares: &[key_share],
             versions: &[TLS13, TLS12],
             ..Default::default()
         })
     };
-    let mut conversation = Conversation::open(49202, 443);
+    let second = [
+        change_cipher_spec(),
+        tls_records(
+            RECORD_HANDSHAKE,
+            &hello((group, client_share)),
+            MAX_FRAGMENT,
+        ),
+    ]
+    .concat();
+    let cuts: &[usize] = if second.len() > 1200 { &[1200] } else { &[] };
+
+    let mut conversation = Conversation::open(client_port, 443);
     conversation
         .client(&tls_records(
             RECORD_HANDSHAKE,
@@ -917,31 +965,17 @@ pub fn tls13_hrr_frames() -> Vec<Vec<u8>> {
         ))
         .server(
             &[
-                tls_records(
-                    RECORD_HANDSHAKE,
-                    &hello_retry_request(SECP256R1),
-                    MAX_FRAGMENT,
-                ),
+                tls_records(RECORD_HANDSHAKE, &hello_retry_request(group), MAX_FRAGMENT),
                 change_cipher_spec(),
             ]
             .concat(),
         )
-        .client(
-            &[
-                change_cipher_spec(),
-                tls_records(
-                    RECORD_HANDSHAKE,
-                    &hello((SECP256R1, SECP256R1_SHARE)),
-                    MAX_FRAGMENT,
-                ),
-            ]
-            .concat(),
-        )
+        .client_segments(&second, cuts)
         .server(
             &[
                 tls_records(
                     RECORD_HANDSHAKE,
-                    &server_hello(SECP256R1, SECP256R1_SHARE),
+                    &server_hello(group, server_share),
                     MAX_FRAGMENT,
                 ),
                 encrypted_record(64),

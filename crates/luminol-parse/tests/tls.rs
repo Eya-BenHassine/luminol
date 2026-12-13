@@ -202,6 +202,57 @@ fn reads_both_rounds_of_a_hello_retry_request() {
 }
 
 #[test]
+fn reads_a_retry_that_moves_to_a_post_quantum_group() {
+    let (_, lines) = fixture_events(common::TLS13_HRR_PQ);
+
+    let client = concat!(
+        r#""kind":"tls_client_hello","#,
+        r#""iface":0,"src":"192.0.2.10","sport":49205,"dst":"192.0.2.20","dport":443,"#,
+        r#""legacy_version":"TLS1.2","supported_versions":["TLS1.3","TLS1.2"],"#,
+        r#""sni":"hrr-pq.example.com","#,
+    );
+    let server = concat!(
+        r#""kind":"tls_server_hello","#,
+        r#""iface":0,"src":"192.0.2.20","sport":443,"dst":"192.0.2.10","dport":49205,"#,
+        r#""version":"TLS1.3","#,
+    );
+    let pq = r#"{"id":4588,"name":"X25519MLKEM768"}"#;
+    assert_eq!(
+        tails(&tls(&lines), "kind"),
+        [
+            [
+                client,
+                PQ_OFFER,
+                r#""key_share_groups":[{"id":29,"name":"x25519"}],"segments":1}"#
+            ]
+            .concat(),
+            [
+                server,
+                r#""hello_retry_request":true,"selected_group":"#,
+                pq,
+                "}"
+            ]
+            .concat(),
+            [
+                client,
+                PQ_OFFER,
+                r#""key_share_groups":["#,
+                pq,
+                r#"],"segments":2}"#
+            ]
+            .concat(),
+            [
+                server,
+                r#""hello_retry_request":false,"selected_group":"#,
+                pq,
+                "}"
+            ]
+            .concat(),
+        ]
+    );
+}
+
+#[test]
 fn reports_a_hello_with_a_missing_segment_as_incomplete() {
     let (summary, lines) = fixture_events(common::TLS_INCOMPLETE);
 
