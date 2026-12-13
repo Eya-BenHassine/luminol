@@ -88,8 +88,9 @@ What does not work yet:
   count as unsupported.
 - In pcapng files, the obsolete packet block (type 2) is skipped rather than read.
 - Flows have no timeouts and no TCP state tracking: a reused address and port pair counts as the
-  same flow. Memory for the flow table is not capped yet (see
-  [THREAT_MODEL.md](THREAT_MODEL.md)).
+  same flow.
+- At most `--max-flows` flows are tracked (1,000,000 by default). Past that, packets of new
+  flows are counted on a `flow table full` line and the flow counts become a lower bound.
 - IP fragments are counted as IPv4 or IPv6 and as unsupported; they are not reassembled.
 - No events are produced and no detection rules run.
 

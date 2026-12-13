@@ -54,6 +54,26 @@ impl fmt::Display for Protocol {
     }
 }
 
+/// Limits applied while reading a capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Options {
+    /// Most TCP and UDP flows tracked at once. Each tracked flow costs memory for the whole
+    /// run, so this bounds what a capture made of many tiny flows can make luminol allocate.
+    pub max_flows: usize,
+}
+
+impl Options {
+    pub const DEFAULT_MAX_FLOWS: usize = 1_000_000;
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            max_flows: Self::DEFAULT_MAX_FLOWS,
+        }
+    }
+}
+
 /// Counts taken over one capture file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PcapSummary {
@@ -72,6 +92,10 @@ pub struct PcapSummary {
     pub tcp_flows: u64,
     /// Distinct UDP conversations, counted the same way.
     pub udp_flows: u64,
+    /// TCP and UDP packets that belonged to no tracked flow because the flow table was full.
+    /// This counts packets, not flows: telling the dropped flows apart would need the very
+    /// memory the cap protects. When it is not zero, the flow counts are a lower bound.
+    pub flow_packets_dropped: u64,
     /// Well-framed pcapng blocks that carry no packet luminol reads: name resolution, interface
     /// statistics, custom blocks and block types it does not know.
     pub blocks_skipped: u64,
@@ -118,11 +142,20 @@ impl FlowKey {
 /// with a link type luminol does not read, or if reading fails. Malformed packets and a truncated
 /// file are reported in the summary instead.
 pub fn summarise<R: Read>(reader: R) -> Result<PcapSummary, ParseError> {
+    summarise_with(reader, &Options::default())
+}
+
+/// Same as [`summarise`], with explicit limits.
+///
+/// # Errors
+///
+/// See [`summarise`].
+pub fn summarise_with<R: Read>(reader: R, options: &Options) -> Result<PcapSummary, ParseError> {
     let mut summary = PcapSummary::default();
     let mut flows = HashSet::new();
 
     let end = read_capture(reader, |item| match item {
-        Item::Packet { link, data } => summary.record(link, data, &mut flows),
+        Item::Packet { link, data } => summary.record(link, data, &mut flows, options.max_flows),
         Item::MalformedPacket => {
             summary.packets += 1;
             summary.malformed += 1;
@@ -143,12 +176,18 @@ pub fn summarise<R: Read>(reader: R) -> Result<PcapSummary, ParseError> {
 /// # Errors
 ///
 /// Returns an error if the file cannot be opened, or for any reason [`summarise`] would.
-pub fn summarise_file(path: &Path) -> Result<PcapSummary, ParseError> {
-    summarise(BufReader::new(File::open(path)?))
+pub fn summarise_file(path: &Path, options: &Options) -> Result<PcapSummary, ParseError> {
+    summarise_with(BufReader::new(File::open(path)?), options)
 }
 
 impl PcapSummary {
-    fn record(&mut self, link: DataLink, frame: &[u8], flows: &mut HashSet<FlowKey>) {
+    fn record(
+        &mut self,
+        link: DataLink,
+        frame: &[u8],
+        flows: &mut HashSet<FlowKey>,
+        max_flows: usize,
+    ) {
         self.packets += 1;
 
         // pcapng interfaces each have their own link type, so this is decided per packet.
@@ -253,11 +292,16 @@ impl PcapSummary {
                 (source, source_port),
                 (destination, destination_port),
             );
-            if flows.insert(key) {
+            if flows.contains(&key) {
+                // Already tracked.
+            } else if flows.len() < max_flows {
+                flows.insert(key);
                 match transport {
                     Transport::Tcp => self.tcp_flows += 1,
                     Transport::Udp => self.udp_flows += 1,
                 }
+            } else {
+                self.flow_packets_dropped += 1;
             }
         }
     }
@@ -275,6 +319,14 @@ impl fmt::Display for PcapSummary {
         writeln!(f, "flows:")?;
         writeln!(f, "  {:<9}{}", Protocol::Tcp, self.tcp_flows)?;
         writeln!(f, "  {:<9}{}", Protocol::Udp, self.udp_flows)?;
+        if self.flow_packets_dropped > 0 {
+            writeln!(
+                f,
+                "flow table full: {} packets belonged to flows that were not tracked; \
+                 flow counts are a lower bound",
+                self.flow_packets_dropped
+            )?;
+        }
         if self.blocks_skipped > 0 {
             writeln!(f, "blocks skipped: {}", self.blocks_skipped)?;
         }

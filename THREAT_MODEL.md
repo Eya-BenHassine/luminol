@@ -44,6 +44,9 @@ These are against A3 and are true of the code today.
   `unwrap_used`, `expect_used`, `panic` and `indexing_slicing` are set to deny in
   `[workspace.lints.clippy]`; `clippy.toml` allows them in tests only. CI runs clippy with
   `-D warnings`.
+- **The flow table is capped.** At most `--max-flows` TCP and UDP flows are tracked (1,000,000
+  by default); packets of further flows are counted and reported instead of growing the table.
+  This is in `crates/luminol-parse/src/summary.rs`.
 - **Bad frames are counted, not fatal.** A frame that does not parse is counted as malformed and
   a well-formed frame luminol does not decode is counted as unsupported; reading continues with
   the next record. A file that ends inside a record, or holds a record that breaks the pcap
@@ -86,12 +89,13 @@ document, before the matching milestone is called done.
 
 ### Parser (A3)
 
-- **Memory is not capped.** The flow table keeps one key per distinct TCP or UDP flow for the
-  whole run and never evicts, so it grows with the number of distinct flows in the file. A
-  crafted capture in which every packet starts a new flow makes memory grow in proportion to the
-  file size. The amount has not been measured yet. A cap on the flow table will be added in a
-  later milestone. The other state is bounded: one record buffer of at most 327,680 bytes and one counter per
-  protocol luminol decodes.
+- **A full flow table hides new flows.** The flow table is capped (`--max-flows`, 1,000,000 by
+  default) and never evicts. Once it is full, packets of flows it does not hold are counted in
+  `flow_packets_dropped` and take no part in flow counts; that counter is packets, not flows,
+  because telling the dropped flows apart would need the memory the cap protects. A crafted
+  capture with more flows than the cap therefore makes later flows invisible, and the summary
+  says so. Memory used per tracked flow has not been measured yet. The other state is bounded:
+  one record buffer of at most 327,680 bytes and one counter per protocol luminol decodes.
 - **Record length is capped, and an oversized record ends the read.** luminol frames records
   itself and buffers one at a time: a packet record may hold at most 262,144 bytes (libpcap's
   maximum snapshot length) and a pcapng block that luminol parses at most 327,680 bytes. Blocks

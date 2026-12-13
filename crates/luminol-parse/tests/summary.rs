@@ -12,8 +12,8 @@ use std::fs;
 
 use common::NgBlock;
 use luminol_parse::{
-    MAX_BLOCK_LEN, MAX_RECORD_LEN, OversizedRecord, ParseError, PcapSummary, Protocol, summarise,
-    summarise_file,
+    MAX_BLOCK_LEN, MAX_RECORD_LEN, Options, OversizedRecord, ParseError, PcapSummary, Protocol,
+    summarise, summarise_file, summarise_with,
 };
 use pcap_file::{DataLink, Endianness};
 use proptest::prelude::*;
@@ -42,7 +42,11 @@ fn committed_fixtures_match_the_generator() {
 
 #[test]
 fn summarises_tcp_handshake_and_dns() {
-    let summary = summarise_file(&common::fixture_path(common::TCP_HANDSHAKE_AND_DNS)).unwrap();
+    let summary = summarise_file(
+        &common::fixture_path(common::TCP_HANDSHAKE_AND_DNS),
+        &Options::default(),
+    )
+    .unwrap();
 
     assert_eq!(
         summary,
@@ -58,6 +62,7 @@ fn summarises_tcp_handshake_and_dns() {
             ]),
             tcp_flows: 1,
             udp_flows: 1,
+            flow_packets_dropped: 0,
             blocks_skipped: 0,
             truncated: false,
             oversized: None,
@@ -67,7 +72,11 @@ fn summarises_tcp_handshake_and_dns() {
 
 #[test]
 fn summarises_mixed_traffic_with_unsupported_and_malformed_frames() {
-    let summary = summarise_file(&common::fixture_path(common::MIXED_V6_ARP)).unwrap();
+    let summary = summarise_file(
+        &common::fixture_path(common::MIXED_V6_ARP),
+        &Options::default(),
+    )
+    .unwrap();
 
     assert_eq!(
         summary,
@@ -86,6 +95,7 @@ fn summarises_mixed_traffic_with_unsupported_and_malformed_frames() {
             ]),
             tcp_flows: 2,
             udp_flows: 1,
+            flow_packets_dropped: 0,
             blocks_skipped: 0,
             truncated: false,
             oversized: None,
@@ -95,7 +105,11 @@ fn summarises_mixed_traffic_with_unsupported_and_malformed_frames() {
 
 #[test]
 fn prints_a_stable_report() {
-    let summary = summarise_file(&common::fixture_path(common::MIXED_V6_ARP)).unwrap();
+    let summary = summarise_file(
+        &common::fixture_path(common::MIXED_V6_ARP),
+        &Options::default(),
+    )
+    .unwrap();
 
     assert_eq!(
         summary.to_string(),
@@ -190,7 +204,11 @@ fn accepts_a_capture_without_packets() {
 
 #[test]
 fn summarises_pcapng_with_several_interfaces() {
-    let summary = summarise_file(&common::fixture_path(common::MULTI_IFACE)).unwrap();
+    let summary = summarise_file(
+        &common::fixture_path(common::MULTI_IFACE),
+        &Options::default(),
+    )
+    .unwrap();
 
     assert_eq!(
         summary,
@@ -208,6 +226,7 @@ fn summarises_pcapng_with_several_interfaces() {
             ]),
             tcp_flows: 1,
             udp_flows: 1,
+            flow_packets_dropped: 0,
             blocks_skipped: 1,
             truncated: false,
             oversized: None,
@@ -251,7 +270,7 @@ fn reports_a_truncated_pcapng_block() {
 
 #[test]
 fn summarises_linux_cooked_capture_v1() {
-    let summary = summarise_file(&common::fixture_path(common::SLL)).unwrap();
+    let summary = summarise_file(&common::fixture_path(common::SLL), &Options::default()).unwrap();
 
     assert_eq!(
         summary,
@@ -268,6 +287,7 @@ fn summarises_linux_cooked_capture_v1() {
             ]),
             tcp_flows: 1,
             udp_flows: 1,
+            flow_packets_dropped: 0,
             blocks_skipped: 0,
             truncated: false,
             oversized: None,
@@ -446,6 +466,35 @@ fn reads_big_endian_pcapng() {
 }
 
 #[test]
+fn stops_tracking_new_flows_when_the_flow_table_is_full() {
+    // Three flows: the UDP exchange (2 packets), then two TCP flows (2 packets and 1 packet).
+    let frames = common::mixed_v6_arp_frames();
+    let bytes = common::pcap(DataLink::ETHERNET, &frames);
+
+    let capped = summarise_with(bytes.as_slice(), &Options { max_flows: 2 }).unwrap();
+    let uncapped = summarise(bytes.as_slice()).unwrap();
+
+    assert_eq!((capped.udp_flows, capped.tcp_flows), (1, 1));
+    assert_eq!(capped.flow_packets_dropped, 1);
+    assert_eq!((uncapped.udp_flows, uncapped.tcp_flows), (1, 2));
+    assert_eq!(uncapped.flow_packets_dropped, 0);
+    // The cap changes flow tracking only.
+    assert_eq!(capped.protocols, uncapped.protocols);
+    assert!(capped.to_string().contains("flow table full: 1 packets"));
+}
+
+#[test]
+fn keeps_counting_packets_of_flows_tracked_before_the_table_filled() {
+    let bytes = common::pcap(DataLink::ETHERNET, &common::tcp_handshake_and_dns_frames());
+
+    let summary = summarise_with(bytes.as_slice(), &Options { max_flows: 1 }).unwrap();
+
+    // The TCP handshake is tracked; both DNS packets belong to the flow that did not fit.
+    assert_eq!((summary.tcp_flows, summary.udp_flows), (1, 0));
+    assert_eq!(summary.flow_packets_dropped, 2);
+}
+
+#[test]
 fn rejects_pcapng_with_an_invalid_section_header() {
     let mut bytes = vec![0x0a, 0x0d, 0x0d, 0x0a];
     bytes.extend_from_slice(&[0; 28]);
@@ -480,7 +529,11 @@ fn rejects_input_that_is_not_a_pcap() {
 
 #[test]
 fn reports_a_missing_file_as_an_io_error() {
-    let err = summarise_file(&common::fixture_path("does_not_exist.pcap")).unwrap_err();
+    let err = summarise_file(
+        &common::fixture_path("does_not_exist.pcap"),
+        &Options::default(),
+    )
+    .unwrap_err();
 
     assert!(matches!(err, ParseError::Io(_)));
 }
@@ -548,6 +601,17 @@ proptest! {
     }
 
     #[test]
+    fn the_flow_cap_is_never_exceeded(
+        frames in prop::collection::vec(damaged_frame(), 0..24),
+        max_flows in 0usize..4,
+    ) {
+        let bytes = common::pcap(DataLink::ETHERNET, &frames);
+        let summary = summarise_with(bytes.as_slice(), &Options { max_flows }).unwrap();
+
+        prop_assert!(summary.tcp_flows + summary.udp_flows <= max_flows as u64);
+    }
+
+    #[test]
     fn arbitrary_frames_never_panic_and_are_all_counted(
         frames in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..128), 0..16),
     ) {
@@ -566,5 +630,6 @@ proptest! {
         prop_assert_eq!(summary.packets, frames.len() as u64);
         prop_assert!(summary.malformed + summary.unsupported <= summary.packets);
         prop_assert!(summary.tcp_flows + summary.udp_flows <= summary.packets);
+        prop_assert_eq!(summary.flow_packets_dropped, 0);
     }
 }
