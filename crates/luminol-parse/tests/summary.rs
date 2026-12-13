@@ -192,15 +192,17 @@ fn summarises_pcapng_with_several_interfaces() {
         PcapSummary {
             packets: 4,
             malformed: 0,
-            unsupported: 2,
+            unsupported: 0,
             protocols: counts(&[
                 (Protocol::Ethernet, 2),
+                (Protocol::Sll2, 2),
                 (Protocol::Arp, 1),
-                (Protocol::Ipv4, 1),
+                (Protocol::Ipv4, 3),
                 (Protocol::Tcp, 1),
+                (Protocol::Udp, 2),
             ]),
             tcp_flows: 1,
-            udp_flows: 0,
+            udp_flows: 1,
             blocks_skipped: 1,
             truncated: false,
         }
@@ -242,6 +244,75 @@ fn reports_a_truncated_pcapng_block() {
 }
 
 #[test]
+fn summarises_linux_cooked_capture_v1() {
+    let summary = summarise_file(&common::fixture_path(common::SLL)).unwrap();
+
+    assert_eq!(
+        summary,
+        PcapSummary {
+            packets: 3,
+            malformed: 0,
+            unsupported: 0,
+            protocols: counts(&[
+                (Protocol::Sll, 3),
+                (Protocol::Ipv4, 2),
+                (Protocol::Ipv6, 1),
+                (Protocol::Tcp, 1),
+                (Protocol::Udp, 2),
+            ]),
+            tcp_flows: 1,
+            udp_flows: 1,
+            blocks_skipped: 0,
+            truncated: false,
+        }
+    );
+}
+
+#[test]
+fn counts_a_cooked_frame_that_is_not_a_network_packet_as_unsupported() {
+    const ARPHRD_NETLINK: u16 = 824;
+    let netlink = common::sll_frame(ARPHRD_NETLINK, 0, &[0; 16]);
+    let all_protocols = common::sll_frame(1, 0x0003, &[0; 16]);
+    let bytes = common::pcap(DataLink::LINUX_SLL, &[netlink, all_protocols]);
+
+    let summary = summarise(bytes.as_slice()).unwrap();
+
+    assert_eq!((summary.malformed, summary.unsupported), (0, 2));
+    assert_eq!(summary.protocols, counts(&[(Protocol::Sll, 2)]));
+}
+
+#[test]
+fn counts_a_cut_cooked_header_as_malformed() {
+    let v1 = common::pcap(DataLink::LINUX_SLL, &[vec![0; 15]]);
+    let v2 = common::pcap(DataLink::LINUX_SLL2, &[vec![0; 19]]);
+
+    for bytes in [v1, v2] {
+        let summary = summarise(bytes.as_slice()).unwrap();
+        assert_eq!((summary.malformed, summary.unsupported), (1, 0));
+        assert!(summary.protocols.is_empty());
+    }
+}
+
+#[test]
+fn counts_packets_on_a_pcapng_interface_with_an_unread_link_type_as_unsupported() {
+    let bytes = common::pcapng(&[
+        NgBlock::Interface {
+            link: DataLink::IEEE802_11,
+            nanoseconds: false,
+        },
+        NgBlock::Packet {
+            interface: 0,
+            frame: vec![0; 32],
+        },
+    ]);
+
+    let summary = summarise(bytes.as_slice()).unwrap();
+
+    assert_eq!((summary.packets, summary.unsupported), (1, 1));
+    assert!(summary.protocols.is_empty());
+}
+
+#[test]
 fn rejects_pcapng_with_an_invalid_section_header() {
     let mut bytes = vec![0x0a, 0x0d, 0x0d, 0x0a];
     bytes.extend_from_slice(&[0; 28]);
@@ -253,13 +324,13 @@ fn rejects_pcapng_with_an_invalid_section_header() {
 }
 
 #[test]
-fn rejects_link_types_other_than_ethernet() {
-    let bytes = common::pcap(DataLink::LINUX_SLL, &[]);
+fn rejects_a_pcap_whose_link_type_is_not_read() {
+    let bytes = common::pcap(DataLink::IEEE802_11, &[]);
 
     let err = summarise(bytes.as_slice()).unwrap_err();
 
     assert!(
-        matches!(&err, ParseError::UnsupportedLinkType(name) if name == "LINUX_SLL"),
+        matches!(&err, ParseError::UnsupportedLinkType(name) if name == "IEEE802_11"),
         "{err}"
     );
 }
@@ -329,6 +400,18 @@ proptest! {
         }
         file.truncate(cut.index(file.len() + 1));
         let _ = summarise(file.as_slice());
+    }
+
+    #[test]
+    fn arbitrary_cooked_frames_never_panic_and_are_all_counted(
+        frames in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..96), 0..16),
+        v2 in any::<bool>(),
+    ) {
+        let link = if v2 { DataLink::LINUX_SLL2 } else { DataLink::LINUX_SLL };
+        let summary = summarise(common::pcap(link, &frames).as_slice()).unwrap();
+
+        prop_assert_eq!(summary.packets, frames.len() as u64);
+        prop_assert!(summary.malformed + summary.unsupported <= summary.packets);
     }
 
     #[test]

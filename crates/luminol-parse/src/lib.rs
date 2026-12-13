@@ -2,6 +2,7 @@
 
 mod capture;
 mod error;
+mod link;
 mod summary;
 
 pub use error::ParseError;

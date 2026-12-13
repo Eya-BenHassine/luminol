@@ -38,6 +38,7 @@ const BASE_TIME: Duration = Duration::from_secs(1_700_000_000);
 pub const TCP_HANDSHAKE_AND_DNS: &str = "tcp_handshake_and_dns.pcap";
 pub const MIXED_V6_ARP: &str = "mixed_v6_arp.pcap";
 pub const MULTI_IFACE: &str = "multi_iface.pcapng";
+pub const SLL: &str = "sll.pcap";
 
 pub fn fixture_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -57,6 +58,7 @@ pub fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
             pcap(DataLink::ETHERNET, &mixed_v6_arp_frames()),
         ),
         (MULTI_IFACE, pcapng(&multi_iface_blocks())),
+        (SLL, pcap(DataLink::LINUX_SLL, &sll_frames())),
     ]
 }
 
@@ -409,4 +411,57 @@ pub fn sll2_udp_frame(
         .write(&mut frame, payload)
         .unwrap();
     frame
+}
+
+/// A Linux cooked capture v1 header (LINKTYPE_LINUX_SLL) in front of `payload`.
+pub fn sll_frame(arphrd: u16, protocol: u16, payload: &[u8]) -> Vec<u8> {
+    [
+        &[0, 0][..], // packet type: sent to us
+        &arphrd.to_be_bytes(),
+        &[0, 6], // link-layer address length
+        &CLIENT_MAC,
+        &[0, 0],
+        &protocol.to_be_bytes(),
+        payload,
+    ]
+    .concat()
+}
+
+/// A classic pcap of cooked frames: a UDP exchange over IPv4 and a TCP SYN over IPv6.
+/// 3 packets, 1 TCP flow, 1 UDP flow.
+pub fn sll_frames() -> Vec<Vec<u8>> {
+    const ARPHRD_ETHER: u16 = 1;
+    vec![
+        sll_frame(
+            ARPHRD_ETHER,
+            0x0800,
+            &build(|out| {
+                PacketBuilder::ipv4(CLIENT_V4, SERVER_V4, 64)
+                    .udp(40000, 5683)
+                    .write(out, b"ping")
+                    .unwrap();
+            }),
+        ),
+        sll_frame(
+            ARPHRD_ETHER,
+            0x0800,
+            &build(|out| {
+                PacketBuilder::ipv4(SERVER_V4, CLIENT_V4, 64)
+                    .udp(5683, 40000)
+                    .write(out, b"pong")
+                    .unwrap();
+            }),
+        ),
+        sll_frame(
+            ARPHRD_ETHER,
+            0x86dd,
+            &build(|out| {
+                PacketBuilder::ipv6(CLIENT_V6, SERVER_V6, 64)
+                    .tcp(49300, 443, 4000, 64240)
+                    .syn()
+                    .write(out, &[])
+                    .unwrap();
+            }),
+        ),
+    ]
 }

@@ -58,15 +58,16 @@ flows:
 
 How the counts are defined:
 
-- A protocol is counted only when its header was actually decoded: Ethernet, VLAN, MACsec, ARP,
-  IPv4, IPv6, ICMPv4, ICMPv6, IGMP, TCP, UDP. Nothing is guessed from port numbers.
+- A protocol is counted only when its header was actually decoded: Ethernet, SLL, SLL2, VLAN,
+  MACsec, ARP, IPv4, IPv6, ICMPv4, ICMPv6, IGMP, TCP, UDP. Nothing is guessed from port numbers.
 - A flow is a TCP or UDP conversation between two address and port pairs. Both directions count
   as one flow.
 - A packet is **malformed** when its bytes do not parse: a header is cut short or carries an
   invalid value. Headers decoded before the error are still counted.
 - A packet is **unsupported** when it is well formed but carries something luminol does not
-  decode yet: an unknown EtherType, an IP protocol other than TCP, UDP, ICMP or IGMP, or an IP
-  fragment. A packet is never both malformed and unsupported.
+  decode yet: an unknown EtherType, an IP protocol other than TCP, UDP, ICMP or IGMP, an IP
+  fragment, or a cooked-capture payload that is not a network packet. A packet is never both
+  malformed and unsupported.
 - If the file ends inside a record, or holds a record too large to read, luminol prints a
   warning, reports the records before it and stops there.
 - In a pcapng file, blocks that carry no packet (name resolution, statistics, custom and unknown
@@ -78,9 +79,10 @@ committed files match what it generates. They contain no real traffic.
 
 What does not work yet:
 
-- **Link types other than Ethernet** are not decoded, including Linux cooked captures
-  (`tcpdump -i any`). A classic pcap with such a link type is rejected; in a pcapng file, where
-  each interface has its own link type, the packets of such an interface count as unsupported.
+- **Link types** other than Ethernet and Linux cooked capture (SLL and SLL2, as written by
+  `tcpdump -i any`) are not decoded. A classic pcap with such a link type is rejected; in a
+  pcapng file, where each interface has its own link type, the packets of such an interface
+  count as unsupported.
 - In pcapng files, the obsolete packet block (type 2) is skipped rather than read.
 - Flows have no timeouts and no TCP state tracking: a reused address and port pair counts as the
   same flow. Memory for the flow table is not capped yet (see

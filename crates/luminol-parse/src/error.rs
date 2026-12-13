@@ -15,6 +15,6 @@ pub enum ParseError {
     #[error("not a valid capture file: {0}")]
     InvalidHeader(String),
 
-    #[error("unsupported link type {0}; only Ethernet captures can be read for now")]
+    #[error("unsupported link type {0}; luminol reads Ethernet and Linux cooked captures")]
     UnsupportedLinkType(String),
 }

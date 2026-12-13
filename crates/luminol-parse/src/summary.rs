@@ -5,11 +5,12 @@ use std::io::{BufReader, Read};
 use std::net::IpAddr;
 use std::path::Path;
 
-use etherparse::{LaxLinkExtSlice, LaxNetSlice, LaxSlicedPacket, TransportSlice};
+use etherparse::{LaxLinkExtSlice, LaxNetSlice, TransportSlice};
 use pcap_file::DataLink;
 
 use crate::capture::{End, Item, read_capture};
 use crate::error::ParseError;
+use crate::link::{self, Frame};
 
 /// A protocol header that was decoded in at least one packet.
 ///
@@ -17,6 +18,10 @@ use crate::error::ParseError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Protocol {
     Ethernet,
+    /// Linux cooked capture, version 1.
+    Sll,
+    /// Linux cooked capture, version 2.
+    Sll2,
     Vlan,
     Macsec,
     Arp,
@@ -33,6 +38,8 @@ impl fmt::Display for Protocol {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.pad(match self {
             Self::Ethernet => "Ethernet",
+            Self::Sll => "SLL",
+            Self::Sll2 => "SLL2",
             Self::Vlan => "VLAN",
             Self::Macsec => "MACsec",
             Self::Arp => "ARP",
@@ -56,8 +63,8 @@ pub struct PcapSummary {
     /// Headers decoded before the error still count in `protocols`.
     pub malformed: u64,
     /// Well-formed packets carrying something luminol does not decode yet: an unknown EtherType,
-    /// an IP protocol other than TCP, UDP, ICMP or IGMP, an IP fragment, or a pcapng interface
-    /// whose link type is not Ethernet. A packet is never both malformed and unsupported.
+    /// an IP protocol other than TCP, UDP, ICMP or IGMP, an IP fragment, a cooked capture payload that is not
+    /// a network packet, or a pcapng interface whose link type luminol does not read. A packet is never both malformed and unsupported.
     pub unsupported: u64,
     /// Number of packets in which each protocol header was decoded.
     pub protocols: BTreeMap<Protocol, u64>,
@@ -105,7 +112,7 @@ impl FlowKey {
 /// # Errors
 ///
 /// Returns an error if the stream is neither a pcap nor a pcapng file, if it is a classic pcap
-/// with a link type other than Ethernet, or if reading fails. Malformed packets and a truncated
+/// with a link type luminol does not read, or if reading fails. Malformed packets and a truncated
 /// file are reported in the summary instead.
 pub fn summarise<R: Read>(reader: R) -> Result<PcapSummary, ParseError> {
     let mut summary = PcapSummary::default();
@@ -138,14 +145,21 @@ impl PcapSummary {
         self.packets += 1;
 
         // pcapng interfaces each have their own link type, so this is decided per packet.
-        if link != DataLink::ETHERNET {
-            self.unsupported += 1;
-            return;
-        }
-
-        let Ok(packet) = LaxSlicedPacket::from_ethernet(frame) else {
-            self.malformed += 1;
-            return;
+        let (link, packet) = match link::decode(link, frame) {
+            Frame::Sliced { link, packet } => (link, packet),
+            Frame::Opaque { link } => {
+                *self.protocols.entry(link).or_insert(0) += 1;
+                self.unsupported += 1;
+                return;
+            }
+            Frame::Cut => {
+                self.malformed += 1;
+                return;
+            }
+            Frame::UnsupportedLink => {
+                self.unsupported += 1;
+                return;
+            }
         };
         if packet.stop_err.is_some() {
             self.malformed += 1;
@@ -159,7 +173,7 @@ impl PcapSummary {
 
         let mut seen = |protocol| *self.protocols.entry(protocol).or_insert(0) += 1;
 
-        seen(Protocol::Ethernet);
+        seen(link);
         // A packet counts once per protocol, however many tags it carries.
         if packet
             .link_exts

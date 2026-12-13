@@ -10,6 +10,7 @@ use pcap_file::pcapng::blocks::{
 use pcap_file::pcapng::{Block, PcapNgReadError, PcapNgReader};
 
 use crate::error::ParseError;
+use crate::link;
 
 /// A pcapng file starts with a section header block, whose type is this palindrome.
 const PCAPNG_MAGIC: [u8; 4] = [0x0a, 0x0d, 0x0d, 0x0a];
@@ -69,7 +70,7 @@ fn read_pcap<R: Read>(reader: R, mut sink: impl FnMut(Item<'_>)) -> Result<End, 
     })?;
 
     let link = pcap.header().datalink;
-    if link != DataLink::ETHERNET {
+    if !link::is_supported(link) {
         return Err(ParseError::UnsupportedLinkType(format!("{link:?}")));
     }
 
