@@ -1,0 +1,9 @@
+target/
+
+# Captures can hold private traffic; only the hand-made test fixtures are tracked.
+*.pcap
+*.pcapng
+!tests/fixtures/*.pcap
+
+.env*
+keys/
