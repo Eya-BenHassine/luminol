@@ -495,6 +495,30 @@ fn keeps_counting_packets_of_flows_tracked_before_the_table_filled() {
 }
 
 #[test]
+fn counts_ip_fragments_as_unsupported_and_keeps_them_out_of_flows() {
+    let fragments = common::ip_fragment_frames();
+    let both = summarise_frames(&fragments[..2]);
+
+    // Neither the first fragment, which holds the UDP header, nor the second is given a
+    // transport protocol or a flow: luminol does not reassemble.
+    assert_eq!((both.packets, both.malformed, both.unsupported), (2, 0, 2));
+    assert_eq!(
+        both.protocols,
+        counts(&[(Protocol::Ethernet, 2), (Protocol::Ipv4, 2)])
+    );
+    assert_eq!(both.tcp_flows + both.udp_flows, 0);
+
+    let summary = summarise_file(
+        &common::fixture_path(common::IP_FRAGMENTS),
+        &Options::default(),
+    )
+    .unwrap();
+    assert_eq!((summary.packets, summary.unsupported), (3, 2));
+    assert_eq!(summary.protocols.get(&Protocol::Udp), Some(&1));
+    assert_eq!(summary.udp_flows, 1);
+}
+
+#[test]
 fn rejects_pcapng_with_an_invalid_section_header() {
     let mut bytes = vec![0x0a, 0x0d, 0x0d, 0x0a];
     bytes.extend_from_slice(&[0; 28]);

@@ -39,6 +39,7 @@ pub const TCP_HANDSHAKE_AND_DNS: &str = "tcp_handshake_and_dns.pcap";
 pub const MIXED_V6_ARP: &str = "mixed_v6_arp.pcap";
 pub const MULTI_IFACE: &str = "multi_iface.pcapng";
 pub const SLL: &str = "sll.pcap";
+pub const IP_FRAGMENTS: &str = "ip_fragments.pcap";
 
 pub fn fixture_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -59,6 +60,10 @@ pub fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
         ),
         (MULTI_IFACE, pcapng(&multi_iface_blocks())),
         (SLL, pcap(DataLink::LINUX_SLL, &sll_frames())),
+        (
+            IP_FRAGMENTS,
+            pcap(DataLink::ETHERNET, &ip_fragment_frames()),
+        ),
     ]
 }
 
@@ -469,4 +474,36 @@ pub fn sll_frames() -> Vec<Vec<u8>> {
             }),
         ),
     ]
+}
+
+/// One UDP datagram over IPv4 cut into two fragments, then one unfragmented datagram of the
+/// same conversation: 3 packets, 2 of them fragments.
+///
+/// The fragments are made by editing the IPv4 header of complete packets. Their header
+/// checksums are therefore wrong, which luminol does not verify.
+pub fn ip_fragment_frames() -> Vec<Vec<u8>> {
+    // Offsets in an Ethernet frame of the IPv4 flags and fragment offset field.
+    const FLAGS: usize = 14 + 6;
+    const MORE_FRAGMENTS: u8 = 0x20;
+
+    let datagram = |payload: &[u8]| {
+        build(|out| {
+            PacketBuilder::ethernet2(CLIENT_MAC, SERVER_MAC)
+                .ipv4(CLIENT_V4, SERVER_V4, 64)
+                .udp(40000, 5683)
+                .write(out, payload)
+                .unwrap();
+        })
+    };
+
+    let mut first = datagram(&[0x11; 16]);
+    first[FLAGS] |= MORE_FRAGMENTS;
+
+    // Fragment offset 3, in units of eight bytes: the 24 bytes after the UDP header and data
+    // of the first fragment. What follows the IPv4 header here is data, not a UDP header.
+    let mut second = datagram(&[0x22; 8]);
+    second[FLAGS] = 0;
+    second[FLAGS + 1] = 3;
+
+    vec![first, second, datagram(b"whole")]
 }
