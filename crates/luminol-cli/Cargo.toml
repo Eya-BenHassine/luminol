@@ -21,3 +21,9 @@ clap.workspace = true
 luminol-core.workspace = true
 luminol-detect.workspace = true
 luminol-parse.workspace = true
+luminol-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

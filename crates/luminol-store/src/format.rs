@@ -73,6 +73,23 @@ fn hex_digit(byte: u8) -> Option<u8> {
     }
 }
 
+/// SHA-256 of a file, read in pieces: a capture can be larger than memory.
+pub fn sha256_file(path: &std::path::Path) -> std::io::Result<[u8; 32]> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        let Some(piece) = buffer.get(..read).filter(|piece| !piece.is_empty()) else {
+            break;
+        };
+        hasher.update(piece);
+    }
+    Ok(hasher.finalize().into())
+}
+
 /// `SHA-256("luminol-store/v1/record" || 0x00 || store_id || line)`, where `line` is the
 /// record's bytes on disk without the newline that ends them.
 #[must_use]

@@ -2,3 +2,5 @@
 *.pcap binary
 *.pcapng binary
 *.png binary
+tests/fixtures/store/* -text
+tests/fixtures/store.checkpoint.json -text

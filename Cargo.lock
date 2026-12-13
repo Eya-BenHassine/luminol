@@ -360,6 +360,10 @@ dependencies = [
  "luminol-core",
  "luminol-detect",
  "luminol-parse",
+ "luminol-store",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
