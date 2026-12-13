@@ -1,7 +1,8 @@
 # Threat model
 
 This is a stub. It states what luminol intends to protect and against whom, so that later
-milestones can be checked against it. Nothing described here is implemented yet.
+milestones can be checked against it. The parser defences against A3 exist in v0.1; everything
+for A1 and A2 is planned.
 
 ## Asset
 
@@ -26,6 +27,35 @@ agents) contain text written as instructions, hoping that an AI assistant queryi
 the MCP server will read that text and follow it. This is a prompt-injection attack delivered
 through the log.
 
+### A3: a crafted capture file aimed at the parser
+
+The attacker controls the bytes of a capture luminol reads: a pcap from an untrusted source, or
+traffic shaped to produce odd frames. Their goal is to make luminol crash, hang, or exhaust
+memory, so that events are lost or the analyst stops trusting the tool.
+
+## Implemented defences (v0.1)
+
+These are against A3 and are true of the code today.
+
+- **Unsafe code is forbidden in every luminol crate.** `unsafe_code = "forbid"` is set in
+  `[workspace.lints.rust]` in the root `Cargo.toml`, and every crate inherits it with
+  `[lints] workspace = true`. The compiler rejects any violation.
+- **`unwrap`, `expect`, `panic!` and slice indexing are denied outside tests.** The clippy lints
+  `unwrap_used`, `expect_used`, `panic` and `indexing_slicing` are set to deny in
+  `[workspace.lints.clippy]`; `clippy.toml` allows them in tests only. CI runs clippy with
+  `-D warnings`.
+- **Bad frames are counted, not fatal.** A frame that does not parse is counted as malformed and
+  a well-formed frame luminol does not decode is counted as unsupported; reading continues with
+  the next record. A file that ends inside a record, or holds a record that breaks the pcap
+  format, yields the counts up to that point with the `truncated` flag set. A file that is not a
+  classic Ethernet pcap returns a typed error. All of this is in
+  `crates/luminol-parse/src/summary.rs`.
+- **Property tests on the parser.** `crates/luminol-parse/tests/summary.rs` runs three properties
+  with `cargo test`, locally and in CI: arbitrary bytes as a file never panic; arbitrary bytes as
+  frames never panic and every frame is counted; valid frames with random bytes overwritten and
+  the tail cut off never panic and every frame is counted. These are property tests with randomly
+  generated inputs, 256 cases per property per run. They are not a proof and not coverage-guided.
+
 ## Planned defences
 
 ### v0.2: tamper-evident store (against A1)
@@ -33,7 +63,8 @@ through the log.
 - Each event is chained to the previous one by hash, so editing, deleting, or reordering an event
   breaks every later link.
 - Each batch is signed with a hybrid signature, ECDSA (secp256k1, SHA-256) and ML-DSA-65. A forger
-  has to break both schemes.
+  has to break both schemes. `luminol verify` will accept a batch only if both signatures are
+  valid, so stripping one of them does not help.
 - `luminol verify` checks the chain and the signatures offline, without trusting the host that
   produced the log.
 
@@ -52,6 +83,29 @@ The claim is that they cannot alter it unnoticed.
 These are stated now so they are not forgotten. Each needs a decision, and a line in this
 document, before the matching milestone is called done.
 
+### Parser (A3)
+
+- **Memory is not capped.** The flow table keeps one key per distinct TCP or UDP flow for the
+  whole run and never evicts, so it grows with the number of distinct flows in the file. A
+  crafted capture in which every packet starts a new flow makes memory grow in proportion to the
+  file size. The amount has not been measured yet. A cap on the flow table will be added in a
+  later milestone. The other state is fixed in size: the read buffer and at most eleven protocol
+  counters.
+- **No per-record length limit of luminol's own.** The only limit is the one in the `pcap-file`
+  reader: its buffer is a fixed 8,000,000 bytes and does not grow, so a record that claims more
+  than that cannot be read. luminol then stops and reports the file as truncated, which also
+  means the records after it are not read. `pcap-file` additionally rejects a record longer than
+  the snap length in the file header, but the attacker writes that header, so it is not a real
+  bound.
+- **Dependencies are trusted.** The lints above cover luminol's own crates. `pcap-file` and
+  `etherparse` do the byte-level decoding and are not covered by them; `pcap-file` uses `unsafe`
+  internally. A panic or memory-safety bug in a dependency is in scope for a report but is not
+  prevented by anything luminol does today, beyond what the property tests happen to reach.
+- **No time limit.** Reading is a single pass over the file and no input is known to make it
+  loop, but nothing enforces an upper bound on run time.
+
+### Store (A1)
+
 - **Stolen signing key.** If A1 can use the signing key (for example because it sits unlocked on
   the compromised host), they can rewrite the log and sign it again. Where the key lives and when
   it is unlocked is a v0.2 design decision.
@@ -60,7 +114,14 @@ document, before the matching milestone is called done.
   latest signed state to be kept somewhere the attacker cannot reach.
 - **Events never recorded.** luminol cannot attest to traffic it did not see, or to events dropped
   before they reached the store.
+
+### MCP server (A2)
+
 - **The assistant itself.** Marking data as untrusted lowers the risk of prompt injection but
   cannot guarantee that a given model ignores it. The v0.3 tests measure what the server returns,
   not how every possible client behaves.
-- **Availability.** Denial of service against the host or the capture is out of scope for now.
+
+### Out of scope for now
+
+- **Availability of the host.** Denial of service against the machine or the capture itself,
+  as opposed to a crafted file handed to the parser, is not addressed.
