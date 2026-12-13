@@ -174,6 +174,7 @@ fn two_stores_of_one_capture_have_different_ids() {
     assert_ne!(ids[0], ids[1]);
 }
 
+// The head is also what `python3 tools/ref_store.py chain tests/fixtures/store` computes.
 #[test]
 fn verify_reports_the_committed_store() {
     let output = luminol(&["verify", STORE, "--checkpoint", CHECKPOINT]);

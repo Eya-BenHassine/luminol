@@ -14,9 +14,9 @@ use luminol_store::{
     RecordHash, RecordType, StoreOptions, Writer, parse_envelope, record_hash, segment_name,
 };
 
-// Heads computed by a separate implementation of the format written from its description, not
-// from this code: the same store id, source, creation time and events, 4 events per batch,
-// segments rolled after 6 records.
+// Heads computed by tools/ref_store.py, a second implementation of the format written from its
+// description, not from this code: `python3 tools/ref_store.py build 10 4 6` and `... build 8 4 6`
+// write the same stores as these tests.
 const HEAD_OF_10_EVENTS: &str = "940cac9d7fe8e68f5253b5eeda464d79e0f15bbaba177d8083769cfd1b1c99b6";
 const HEAD_OF_8_EVENTS: &str = "87e864c69e970ef7688ac1651c738063772f28b9f45f5189471cdbfbcf1183ac";
 

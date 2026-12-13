@@ -390,6 +390,11 @@ How `luminol verify` reports:
 | `shorter-than-checkpoint` | the store ends before the record the checkpoint names |
 | `checkpoint-mismatch` | the record the checkpoint names has another hash |
 
+- `tools/ref_store.py` is a second implementation of the format, in Python with the standard
+  library only, written from this description rather than from the Rust code. `python3
+  tools/ref_store.py chain tests/fixtures/store` recomputes the fixture's chain and prints the
+  head shown above; `python3 tools/ref_store.py build 10 4 6` prints the head the store tests
+  pin.
 - The verifier reads one line at a time, stops at the first problem and keeps no state that
   grows with the store. `crates/luminol-store/tests/allocation.rs` checks that its peak memory
   stays under 256 KiB for stores of 10 and 20,000 events, and under 2.25 MiB for hostile files.
