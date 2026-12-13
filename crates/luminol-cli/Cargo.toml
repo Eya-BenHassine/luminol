@@ -18,4 +18,5 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+luminol-core.workspace = true
 luminol-parse.workspace = true

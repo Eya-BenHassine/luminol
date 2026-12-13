@@ -7,8 +7,9 @@ reveal traces in network traffic and to make sure nobody can wipe them later.
 
 Pipeline: **capture → parse → detect → store (tamper-evident) → query (MCP)**.
 
-> **Status: early work in progress.** luminol can read a pcap file and count its packets, protocols
-> and flows. Events, detection rules, the tamper-evident store and the MCP server do not exist yet.
+> **Status: early work in progress.** luminol can read a capture file, count its packets,
+> protocols and flows, and report the DNS messages in it as events. Other events, detection rules,
+> the tamper-evident store and the MCP server do not exist yet.
 > See [What works today](#what-works-today) and [Milestones](#milestones).
 
 ## What it is designed to do
@@ -38,8 +39,10 @@ people's traffic, bypassing encryption, or attacking hosts.
 
 ## What works today
 
-`luminol summary` reads a capture file, classic pcap or pcapng, and prints how many packets it holds, which protocol
-headers were decoded, and how many TCP and UDP flows it contains:
+### Summary
+
+`luminol summary` reads a capture file, classic pcap or pcapng, and prints how many packets it
+holds, which protocol headers were decoded, and how many TCP and UDP flows it contains:
 
 ```console
 $ cargo run -p luminol-cli -- summary tests/fixtures/tcp_handshake_and_dns.pcap
@@ -59,7 +62,8 @@ flows:
 How the counts are defined:
 
 - A protocol is counted only when its header was actually decoded: Ethernet, SLL, SLL2, VLAN,
-  MACsec, ARP, IPv4, IPv6, ICMPv4, ICMPv6, IGMP, TCP, UDP. Nothing is guessed from port numbers.
+  MACsec, ARP, IPv4, IPv6, ICMPv4, ICMPv6, IGMP, TCP, UDP. These counts guess nothing from port
+  numbers.
 - A flow is a TCP or UDP conversation between two address and port pairs. Both directions count
   as one flow.
 - A packet is **malformed** when its bytes do not parse: a header is cut short or carries an
@@ -77,6 +81,48 @@ How the counts are defined:
   block types) are skipped and counted on a `blocks skipped` line. A packet block that names an
   interface the file never declared counts as malformed.
 
+### Events
+
+`luminol events` prints what it found in the capture as JSON, one object per line. Today that is
+DNS messages only:
+
+```console
+$ cargo run -p luminol-cli -- events tests/fixtures/tcp_handshake_and_dns.pcap
+{"v":1,"seq":0,"ts":"2023-11-14T22:13:20.003000000Z","kind":"dns","iface":0,"src":"192.0.2.10","sport":53124,"dst":"192.0.2.53","dport":53,"id":6699,"response":false,"opcode":0,"rcode":0,"qdcount":1,"ancount":0,"questions":[{"name":"example.com","qtype":"A"}],"answers":[]}
+{"v":1,"seq":1,"ts":"2023-11-14T22:13:20.004000000Z","kind":"dns","iface":0,"src":"192.0.2.53","sport":53,"dst":"192.0.2.10","dport":53124,"id":6699,"response":true,"opcode":0,"rcode":0,"qdcount":1,"ancount":1,"questions":[{"name":"example.com","qtype":"A"}],"answers":[{"name":"example.com","rtype":"A","ttl":60,"data":"192.0.2.80"}]}
+```
+
+Every line carries:
+
+- `v`, the schema version, and `seq`, the position of the line in the output, from zero and
+  without gaps.
+- `ts`, the capture time of the packet in UTC with nanoseconds. It is `null` when the capture
+  gives no time, as pcapng simple packet blocks do.
+- `kind`, then `iface` (the pcapng interface, zero in a classic pcap), `src`, `sport`, `dst` and
+  `dport`.
+
+How a `dns` event is produced:
+
+- A UDP payload is read as DNS when one of its ports is 53. A payload on that port that does not
+  parse produces no event and is counted (the count is not printed by `luminol summary` yet).
+- `questions` holds at most 4 entries and `answers` at most 32. `qdcount` and `ancount` are the
+  numbers the message announces, so a shorter list is visible. When the capture holds only the
+  start of a message, the answers that are whole are reported.
+- `data` is filled for A, AAAA, NS, CNAME and PTR records and is `null` for the others. Record
+  types outside a short list of names are written as `TYPE<number>`. The authority and
+  additional sections are not read.
+
+Names come from the packet, so whoever sent the packet chose them. luminol treats them as data:
+
+- Only printable ASCII is kept. Every other byte, the backslash itself, and a dot inside a DNS
+  label are written as `\xNN`. An event is therefore always one line, the original bytes can be
+  recovered, and a dot in a name is always a label boundary.
+- A name longer than 255 bytes is cut there and the entry gains `"truncated": true` (or
+  `"data_truncated": true` for a name in `data`).
+
+Escaping keeps the log well formed. It does not make the text trustworthy: a name can still read
+like an instruction, and anything that reads the log must treat it as data.
+
 The captures in `tests/fixtures/` are hand-made by the test suite, which also checks that the
 committed files match what it generates. They contain no real traffic.
 
@@ -92,13 +138,15 @@ What does not work yet:
 - At most `--max-flows` flows are tracked (1,000,000 by default). Past that, packets of new
   flows are counted on a `flow table full` line and the flow counts become a lower bound.
 - IP fragments are counted as IPv4 or IPv6 and as unsupported; they are not reassembled.
-- No events are produced and no detection rules run.
+- DNS over TCP, multicast DNS (port 5353) and LLMNR (port 5355) are not read yet.
+- TLS handshakes and TCP flows produce no events yet.
+- No detection rules run.
 
 ## Milestones
 
 | Version | Scope | Status |
 |---|---|---|
-| v0.1 | Offline pipeline: pcap → events (DNS, TLS handshake metadata, TCP flags and flows) → four rules (port scan, SSH brute-force pattern, suspicious DNS, PQ-readiness report) → JSONL → CLI summary | in progress: pcap and pcapng reading and packet, protocol and flow counts are done |
+| v0.1 | Offline pipeline: pcap → events (DNS, TLS handshake metadata, TCP flags and flows) → four rules (port scan, SSH brute-force pattern, suspicious DNS, PQ-readiness report) → JSONL → CLI summary | in progress: pcap and pcapng reading, packet, protocol and flow counts, and DNS events are done |
 | v0.2 | Tamper-evident store: hash chain, hybrid-signed batches, `luminol verify` | not started |
 | v0.3 | MCP server with a log-poisoning test suite and a short write-up | not started |
 | v0.4 | Benchmarks on public datasets, committed in `bench/` | not started |
