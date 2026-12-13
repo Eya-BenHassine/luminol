@@ -151,10 +151,11 @@ How a `dns` event is produced:
 
 A TLS handshake gives one line per hello. This capture holds a ClientHello that offers the
 hybrid post-quantum group X25519MLKEM768 and is too long for one TCP segment, and the ServerHello
-that selects the group (the `tcp_flow` line that follows them is left out here):
+that selects the group (the `tcp_flow` and `pq_readiness` lines that follow them are left out
+here):
 
 ```console
-$ cargo run -p luminol-cli -- events tests/fixtures/tls13_pq_split.pcap
+$ cargo run -p luminol-cli -- events tests/fixtures/tls13_pq_split.pcap | head -n 2
 {"v":1,"seq":0,"ts":"2023-11-14T22:13:20.004000000Z","kind":"tls_client_hello","iface":0,"src":"192.0.2.10","sport":49200,"dst":"192.0.2.20","dport":443,"legacy_version":"TLS1.2","supported_versions":["TLS1.3","TLS1.2"],"sni":"pq.example.com","supported_groups":[{"id":4588,"name":"X25519MLKEM768"},{"id":29,"name":"x25519"},{"id":23,"name":"secp256r1"}],"key_share_groups":[{"id":4588,"name":"X25519MLKEM768"},{"id":29,"name":"x25519"}],"segments":2}
 {"v":1,"seq":1,"ts":"2023-11-14T22:13:20.005000000Z","kind":"tls_server_hello","iface":0,"src":"192.0.2.20","sport":443,"dst":"192.0.2.10","dport":49200,"version":"TLS1.3","hello_retry_request":false,"selected_group":{"id":4588,"name":"X25519MLKEM768"}}
 ```
