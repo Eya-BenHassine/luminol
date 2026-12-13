@@ -302,7 +302,12 @@ pub const LOCAL_USE_BLOCK: u32 = 0x8000_0001;
 /// Writes a little-endian pcapng section. Packets are one millisecond apart; those on a
 /// nanosecond interface get 7 ns added so that the finer resolution is visible.
 pub fn pcapng(blocks: &[NgBlock]) -> Vec<u8> {
-    let mut writer = PcapNgWriter::with_endianness(Vec::new(), Endianness::Little).unwrap();
+    pcapng_with(Endianness::Little, blocks)
+}
+
+/// Same as [`pcapng`], in the given byte order.
+pub fn pcapng_with(endianness: Endianness, blocks: &[NgBlock]) -> Vec<u8> {
+    let mut writer = PcapNgWriter::with_endianness(Vec::new(), endianness).unwrap();
     let mut nanosecond_interfaces = Vec::new();
     for (index, block) in blocks.iter().enumerate() {
         match block {

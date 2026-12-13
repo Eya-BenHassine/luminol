@@ -8,7 +8,7 @@ use std::path::Path;
 use etherparse::{LaxLinkExtSlice, LaxNetSlice, TransportSlice};
 use pcap_file::DataLink;
 
-use crate::capture::{End, Item, read_capture};
+use crate::capture::{End, Item, OversizedRecord, read_capture};
 use crate::error::ParseError;
 use crate::link::{self, Frame};
 
@@ -78,6 +78,9 @@ pub struct PcapSummary {
     /// The file ended inside a record or block, or held one that breaks the file format. The
     /// counts cover what came before that point only.
     pub truncated: bool,
+    /// A record or block claimed a length larger than luminol reads. Reading stopped there and
+    /// the counts cover what came before it only.
+    pub oversized: Option<OversizedRecord>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -126,7 +129,11 @@ pub fn summarise<R: Read>(reader: R) -> Result<PcapSummary, ParseError> {
         }
         Item::SkippedBlock => summary.blocks_skipped += 1,
     })?;
-    summary.truncated = matches!(end, End::Truncated);
+    match end {
+        End::Complete => {}
+        End::Truncated => summary.truncated = true,
+        End::Oversized(record) => summary.oversized = Some(record),
+    }
 
     Ok(summary)
 }

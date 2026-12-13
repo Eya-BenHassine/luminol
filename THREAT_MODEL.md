@@ -47,7 +47,8 @@ These are against A3 and are true of the code today.
 - **Bad frames are counted, not fatal.** A frame that does not parse is counted as malformed and
   a well-formed frame luminol does not decode is counted as unsupported; reading continues with
   the next record. A file that ends inside a record, or holds a record that breaks the pcap
-  format, yields the counts up to that point with the `truncated` flag set. A file that is
+  format, yields the counts up to that point with the `truncated` flag set. A record that claims
+  more bytes than luminol reads is reported separately, with its offset. A file that is
   neither a pcap nor a pcapng capture returns a typed error. This is in
   `crates/luminol-parse/src/capture.rs` and `summary.rs`.
 - **Property tests on the parser.** `crates/luminol-parse/tests/summary.rs` runs five properties
@@ -89,17 +90,19 @@ document, before the matching milestone is called done.
   whole run and never evicts, so it grows with the number of distinct flows in the file. A
   crafted capture in which every packet starts a new flow makes memory grow in proportion to the
   file size. The amount has not been measured yet. A cap on the flow table will be added in a
-  later milestone. The other state is fixed in size: the read buffer and at most eleven protocol
-  counters.
-- **No per-record length limit of luminol's own.** The only limit is the one in the `pcap-file`
-  reader: its buffer is a fixed 8,000,000 bytes and does not grow, so a record that claims more
-  than that cannot be read. luminol then stops and reports the file as truncated, which also
-  means the records after it are not read. `pcap-file` additionally rejects a record longer than
-  the snap length in the file header, but the attacker writes that header, so it is not a real
-  bound.
+  later milestone. The other state is bounded: one record buffer of at most 327,680 bytes and one counter per
+  protocol luminol decodes.
+- **Record length is capped, and an oversized record ends the read.** luminol frames records
+  itself and buffers one at a time: a packet record may hold at most 262,144 bytes (libpcap's
+  maximum snapshot length) and a pcapng block that luminol parses at most 327,680 bytes. Blocks
+  that carry no packet are skipped without being buffered. A record that claims more is reported
+  with its offset, its claimed length and the number of bytes left unread, and reading stops
+  there: the length may be corrupt, so the next record cannot be located reliably. An attacker
+  who can insert such a record hides everything after it from luminol, though not silently.
 - **Dependencies are trusted.** The lints above cover luminol's own crates. `pcap-file` and
-  `etherparse` do the byte-level decoding and are not covered by them; `pcap-file` uses `unsafe`
-  internally. A panic or memory-safety bug in a dependency is in scope for a report but is not
+  `etherparse` do the byte-level decoding and are not covered by them. In `pcap-file` 3.0.0 the
+  only `unsafe` code is in its buffered readers, which luminol does not call: it frames records
+  itself and uses the crate's header and block parsers. A panic or memory-safety bug in a dependency is in scope for a report but is not
   prevented by anything luminol does today, beyond what the property tests happen to reach.
 - **No time limit.** Reading is a single pass over the file and no input is known to make it
   loop, but nothing enforces an upper bound on run time.

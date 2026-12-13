@@ -68,8 +68,11 @@ How the counts are defined:
   decode yet: an unknown EtherType, an IP protocol other than TCP, UDP, ICMP or IGMP, an IP
   fragment, or a cooked-capture payload that is not a network packet. A packet is never both
   malformed and unsupported.
-- If the file ends inside a record, or holds a record too large to read, luminol prints a
-  warning, reports the records before it and stops there.
+- If the file ends inside a record, luminol prints a warning, reports the records before it and
+  stops there.
+- If a record claims more than 262,144 bytes of packet data, luminol prints a warning with the
+  record's offset, the length it claims and how many bytes of the file were left unread, reports
+  the records before it and stops there.
 - In a pcapng file, blocks that carry no packet (name resolution, statistics, custom and unknown
   block types) are skipped and counted on a `blocks skipped` line. A packet block that names an
   interface the file never declared counts as malformed.

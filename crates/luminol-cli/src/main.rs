@@ -28,6 +28,16 @@ fn main() -> ExitCode {
         Command::Summary { file } => match luminol_parse::summarise_file(&file) {
             Ok(summary) => {
                 print!("{summary}");
+                if let Some(record) = summary.oversized {
+                    eprintln!(
+                        "warning: {}: the record at offset {} claims {} bytes, more than luminol \
+                         reads; the last {} bytes of the file were not read",
+                        file.display(),
+                        record.offset,
+                        record.claimed_len,
+                        record.bytes_unread
+                    );
+                }
                 if summary.truncated {
                     eprintln!(
                         "warning: {}: the capture ends with a truncated or invalid record; \

@@ -11,8 +11,11 @@ use std::collections::BTreeMap;
 use std::fs;
 
 use common::NgBlock;
-use luminol_parse::{ParseError, PcapSummary, Protocol, summarise, summarise_file};
-use pcap_file::DataLink;
+use luminol_parse::{
+    MAX_BLOCK_LEN, MAX_RECORD_LEN, OversizedRecord, ParseError, PcapSummary, Protocol, summarise,
+    summarise_file,
+};
+use pcap_file::{DataLink, Endianness};
 use proptest::prelude::*;
 
 /// Set to rewrite `tests/fixtures/` from the generator instead of checking it.
@@ -57,6 +60,7 @@ fn summarises_tcp_handshake_and_dns() {
             udp_flows: 1,
             blocks_skipped: 0,
             truncated: false,
+            oversized: None,
         }
     );
 }
@@ -84,6 +88,7 @@ fn summarises_mixed_traffic_with_unsupported_and_malformed_frames() {
             udp_flows: 1,
             blocks_skipped: 0,
             truncated: false,
+            oversized: None,
         }
     );
 }
@@ -205,6 +210,7 @@ fn summarises_pcapng_with_several_interfaces() {
             udp_flows: 1,
             blocks_skipped: 1,
             truncated: false,
+            oversized: None,
         }
     );
 }
@@ -264,6 +270,7 @@ fn summarises_linux_cooked_capture_v1() {
             udp_flows: 1,
             blocks_skipped: 0,
             truncated: false,
+            oversized: None,
         }
     );
 }
@@ -310,6 +317,132 @@ fn counts_packets_on_a_pcapng_interface_with_an_unread_link_type_as_unsupported(
 
     assert_eq!((summary.packets, summary.unsupported), (1, 1));
     assert!(summary.protocols.is_empty());
+}
+
+/// A little-endian pcap record header claiming `captured` bytes of data.
+fn record_header(captured: u32, original: u32) -> Vec<u8> {
+    [
+        [0; 4],
+        [0; 4],
+        captured.to_le_bytes(),
+        original.to_le_bytes(),
+    ]
+    .concat()
+}
+
+#[test]
+fn reports_an_oversized_pcap_record_with_its_offset_and_the_bytes_left_unread() {
+    let mut bytes = common::pcap(DataLink::ETHERNET, &common::tcp_handshake_and_dns_frames());
+    let offset = bytes.len() as u64;
+    bytes.extend_from_slice(&record_header(MAX_RECORD_LEN + 1, MAX_RECORD_LEN + 1));
+    bytes.extend_from_slice(&[0xaa; 100]);
+
+    let summary = summarise(bytes.as_slice()).unwrap();
+
+    assert_eq!(summary.packets, 5);
+    assert!(!summary.truncated);
+    assert_eq!(
+        summary.oversized,
+        Some(OversizedRecord {
+            offset,
+            claimed_len: u64::from(MAX_RECORD_LEN) + 1,
+            bytes_unread: 116,
+        })
+    );
+}
+
+#[test]
+fn reads_a_pcap_record_of_the_largest_accepted_size() {
+    let frame = vec![0; MAX_RECORD_LEN as usize];
+    let header = pcap_file::pcap::PcapHeader {
+        snaplen: MAX_RECORD_LEN,
+        endianness: Endianness::Little,
+        ..Default::default()
+    };
+    let mut bytes = Vec::new();
+    header.write_to(&mut bytes).unwrap();
+    bytes.extend_from_slice(&record_header(MAX_RECORD_LEN, MAX_RECORD_LEN));
+    bytes.extend_from_slice(&frame);
+
+    let summary = summarise(bytes.as_slice()).unwrap();
+
+    assert_eq!((summary.packets, summary.oversized), (1, None));
+    assert!(!summary.truncated);
+}
+
+#[test]
+fn counts_a_pcap_record_with_inconsistent_lengths_as_malformed_and_reads_on() {
+    let mut bytes = common::pcap(DataLink::ETHERNET, &[]);
+    bytes.extend_from_slice(&record_header(4, 2));
+    bytes.extend_from_slice(&[0; 4]);
+    let lldp = common::lldp_frame();
+    let len = u32::try_from(lldp.len()).unwrap();
+    bytes.extend_from_slice(&record_header(len, len));
+    bytes.extend_from_slice(&lldp);
+
+    let summary = summarise(bytes.as_slice()).unwrap();
+
+    assert_eq!(
+        (summary.packets, summary.malformed, summary.unsupported),
+        (2, 1, 1)
+    );
+    assert!(!summary.truncated);
+}
+
+#[test]
+fn reports_an_oversized_pcapng_packet_block() {
+    let mut bytes = common::pcapng(&[NgBlock::Interface {
+        link: DataLink::ETHERNET,
+        nanoseconds: false,
+    }]);
+    let offset = bytes.len() as u64;
+    bytes.extend_from_slice(&6u32.to_le_bytes());
+    bytes.extend_from_slice(&(MAX_BLOCK_LEN + 4).to_le_bytes());
+    bytes.extend_from_slice(&[0; 40]);
+
+    let summary = summarise(bytes.as_slice()).unwrap();
+
+    assert_eq!(
+        summary.oversized,
+        Some(OversizedRecord {
+            offset,
+            claimed_len: u64::from(MAX_BLOCK_LEN) + 4,
+            bytes_unread: 48,
+        })
+    );
+}
+
+#[test]
+fn skips_a_large_pcapng_block_that_carries_no_packet() {
+    let bytes = common::pcapng(&[
+        NgBlock::Interface {
+            link: DataLink::ETHERNET,
+            nanoseconds: false,
+        },
+        NgBlock::Raw {
+            block_type: common::LOCAL_USE_BLOCK,
+            body: vec![0x55; 2 * MAX_BLOCK_LEN as usize],
+        },
+        NgBlock::SimplePacket(common::lldp_frame()),
+    ]);
+
+    let summary = summarise(bytes.as_slice()).unwrap();
+
+    assert_eq!((summary.packets, summary.blocks_skipped), (1, 1));
+    assert_eq!(summary.oversized, None);
+    assert!(!summary.truncated);
+}
+
+#[test]
+fn reads_big_endian_pcapng() {
+    let little = common::pcapng(&common::multi_iface_blocks());
+    let big = common::pcapng_with(Endianness::Big, &common::multi_iface_blocks());
+
+    assert_ne!(little, big);
+    assert_eq!(
+        summarise(big.as_slice()).unwrap(),
+        summarise(little.as_slice()).unwrap()
+    );
 }
 
 #[test]
