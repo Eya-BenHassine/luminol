@@ -1,0 +1,28 @@
+# Sigma-style metadata. The detection logic is the port_scan detector in luminol-detect.
+title: TCP port scan
+id: port-scan
+status: experimental
+description: >-
+  One source sent SYNs to many distinct (host, port) pairs within a short stretch of capture
+  time, and those connections were never established: no SYN-ACK came back, or a RST ended
+  them before the handshake completed. Connections that were established and later reset, as
+  browsers often do, are not counted.
+author: Eya Ben Hassine
+date: 2026-12-13
+references:
+  - https://attack.mitre.org/techniques/T1046/
+tags:
+  - attack.discovery
+  - attack.t1046
+level: medium
+falsepositives:
+  - Vulnerability scanners and inventory tools run by the network's owners.
+  - A client retrying many services on a host that is down.
+detection:
+  detector: port_scan
+  parameters:
+    # A heuristic, not a measured value. Ordinary clients rarely leave 50 different services
+    # unanswered or refused within a minute; a scan of the 100 most common ports does.
+    min_targets: 50
+    # Sliding window over capture timestamps. Slower scans spread over more time are missed.
+    window_seconds: 60

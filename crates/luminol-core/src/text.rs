@@ -49,30 +49,39 @@ pub fn push_escaped(text: &mut String, byte: u8, reserved: &[u8]) {
     }
 }
 
+/// Inverse of [`escape`]: the bytes an escaped text stands for.
+///
+/// A backslash that does not start a well-formed `\xNN` is kept as it is, so text that did
+/// not come from [`escape`] cannot make this fail.
+#[must_use]
+pub fn unescape(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        if let [b'\\', b'x', high, low, after @ ..] = rest
+            && let (Some(high), Some(low)) = (hex_digit(*high), hex_digit(*low))
+        {
+            out.push(high << 4 | low);
+            rest = after;
+        } else {
+            out.push(byte);
+            rest = tail;
+        }
+    }
+    out
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    char::from(byte)
+        .to_digit(16)
+        .and_then(|digit| u8::try_from(digit).ok())
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
 
     use super::*;
-
-    /// Inverse of [`escape`], to check that nothing is lost or ambiguous.
-    fn unescape(text: &str) -> Vec<u8> {
-        let bytes = text.as_bytes();
-        let mut out = Vec::new();
-        let mut index = 0;
-        while index < bytes.len() {
-            if bytes[index] == b'\\' {
-                assert_eq!(bytes[index + 1], b'x');
-                let hex = std::str::from_utf8(&bytes[index + 2..index + 4]).unwrap();
-                out.push(u8::from_str_radix(hex, 16).unwrap());
-                index += 4;
-            } else {
-                out.push(bytes[index]);
-                index += 1;
-            }
-        }
-        out
-    }
 
     #[test]
     fn keeps_printable_ascii_and_escapes_the_rest() {
@@ -111,7 +120,18 @@ mod tests {
         assert_eq!((escaped.text.len(), escaped.truncated), (255 * 4, true));
     }
 
+    #[test]
+    fn unescape_keeps_a_backslash_that_starts_no_escape() {
+        assert_eq!(unescape("a\\b\\x4"), b"a\\b\\x4");
+        assert_eq!(unescape("\\xZZ\\x41"), b"\\xZZA");
+    }
+
     proptest! {
+        #[test]
+        fn unescape_never_panics(text in "\\PC{0,64}") {
+            let _ = unescape(&text);
+        }
+
         #[test]
         fn output_is_printable_ascii_and_reversible(
             bytes in prop::collection::vec(any::<u8>(), 0..400),

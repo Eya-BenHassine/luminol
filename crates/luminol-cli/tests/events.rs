@@ -57,3 +57,57 @@ fn events_fails_with_a_message_when_the_file_is_missing() {
             .starts_with("error: ")
     );
 }
+
+fn rules_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rules")
+}
+
+#[test]
+fn alerts_follow_the_events_and_continue_their_sequence() {
+    let output = luminol_events(&rules_dir().join("port_scan/fires.pcap"));
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    // Fifty probes, each one flow, then one alert.
+    assert_eq!(lines.len(), 51);
+    assert!(
+        lines[..50]
+            .iter()
+            .all(|line| line.contains(r#""kind":"tcp_flow""#))
+    );
+    assert!(lines[50].starts_with(r#"{"v":1,"seq":50,"#));
+    assert!(lines[50].contains(r#""kind":"alert","rule":"port-scan""#));
+}
+
+#[test]
+fn a_rules_directory_replaces_the_built_in_rules() {
+    let output = Command::new(env!("CARGO_BIN_EXE_luminol"))
+        .arg("events")
+        .arg(rules_dir().join("port_scan/fires.pcap"))
+        .arg("--rules")
+        .arg(rules_dir())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains(r#""kind":"alert""#)
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_luminol"))
+        .arg("events")
+        .arg(fixture("tcp_handshake_and_dns.pcap"))
+        .arg("--rules")
+        .arg(fixture("does_not_exist"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .starts_with("error: rules: cannot read ")
+    );
+}

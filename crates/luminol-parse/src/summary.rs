@@ -279,8 +279,9 @@ impl<S: FnMut(&Record)> Analyser<S> {
             Event::TlsClientHello(_) => self.summary.tls_client_hello_events += 1,
             Event::TlsServerHello(_) => self.summary.tls_server_hello_events += 1,
             Event::TlsIncomplete(_) => self.summary.tls_incomplete_events += 1,
-            // Counted as `tcp_flows` when the flow was opened.
-            Event::TcpFlow(_) => {}
+            // Counted as `tcp_flows` when the flow was opened. Alerts come from the rules,
+            // never from the parser.
+            Event::TcpFlow(_) | Event::Alert(_) => {}
         }
         let record = Record::new(self.next_seq, ts, event);
         self.next_seq += 1;

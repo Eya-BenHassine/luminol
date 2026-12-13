@@ -7,7 +7,9 @@ yanked = "deny"
 
 [licenses]
 version = 2
-allow = ["MIT", "Apache-2.0", "Unicode-3.0"]
+# BSD-3-Clause: encoding_rs, which the YAML reader for rule files needs, carries it for
+# data from the WHATWG Encoding Standard. It is permissive and compatible with MIT.
+allow = ["MIT", "Apache-2.0", "Unicode-3.0", "BSD-3-Clause"]
 confidence-threshold = 0.9
 
 [bans]

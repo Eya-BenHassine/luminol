@@ -8,6 +8,7 @@ use std::net::IpAddr;
 
 use serde::Serialize;
 
+use crate::alert::Alert;
 use crate::groups::Group;
 use crate::timestamp::Timestamp;
 
@@ -50,6 +51,7 @@ pub enum Event {
     TlsServerHello(TlsServerHello),
     TlsIncomplete(TlsIncomplete),
     TcpFlow(TcpFlow),
+    Alert(Alert),
 }
 
 /// Who sent what to whom. `src` is the sender of the packet or stream the event describes; for

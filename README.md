@@ -8,8 +8,9 @@ reveal traces in network traffic and to make sure nobody can wipe them later.
 Pipeline: **capture → parse → detect → store (tamper-evident) → query (MCP)**.
 
 > **Status: early work in progress.** luminol can read a capture file, count its packets,
-> protocols and flows, and report the DNS messages, TCP connections and TLS hellos in it as
-> events. Detection rules, the tamper-evident store and the MCP server do not exist yet.
+> protocols and flows, report the DNS messages, TCP connections and TLS hellos in it as events,
+> and run three detection rules over them. The tamper-evident store and the MCP server do not
+> exist yet.
 > See [What works today](#what-works-today) and [Milestones](#milestones).
 
 ## What it is designed to do
@@ -85,7 +86,7 @@ How the counts are defined:
 ### Events
 
 `luminol events` prints what it found in the capture as JSON, one object per line: DNS messages,
-TCP connections and TLS hellos.
+TCP connections and TLS hellos, then the alerts of the detection rules (see [Rules](#rules)).
 
 ```console
 $ cargo run -p luminol-cli -- events tests/fixtures/tcp_handshake_and_dns.pcap
@@ -187,8 +188,45 @@ luminol treats them as data:
 Escaping keeps the log well formed. It does not make the text trustworthy: a name can still read
 like an instruction, and anything that reads the log must treat it as data.
 
-The captures in `tests/fixtures/` are hand-made by the test suite, which also checks that the
-committed files match what it generates. They contain no real traffic.
+The captures in `tests/fixtures/` and `rules/*/` are hand-made by the test suite, which also
+checks that the committed files match what it generates. They contain no real traffic.
+
+### Rules
+
+Each rule is a directory under [`rules/`](rules/) holding a `rule.yml` and two captures: one that
+makes the rule fire and one just under its threshold. A rule file carries Sigma-style metadata
+(title, id, status, ATT&CK tags, level, false positives) and names a detector written in Rust,
+with its thresholds. It is not Sigma: luminol does not evaluate Sigma detection logic. The rules
+are built into the binary; `luminol events --rules <dir>` reads another directory instead.
+
+| Rule | ATT&CK | Fires when |
+|---|---|---|
+| `port-scan` | T1046 | one source sent SYNs to at least 50 distinct (host, port) pairs within 60 s, counting only connections that were never established: no SYN-ACK came back, or a RST came before the handshake completed |
+| `ssh-connections` | T1110 | one client opened at least 10 connections to one server within 60 s, each starting with an `SSH-` banner |
+| `suspicious-dns` | T1071.004, T1568.002 | a DNS question has a label of at least 40 bytes, or of at least 20 bytes with a Shannon entropy of at least 3.8 bits per byte |
+
+Alerts are written after every event, with `"kind": "alert"`:
+
+```console
+$ cargo run -p luminol-cli -- events rules/port_scan/fires.pcap | tail -n 1
+{"v":1,"seq":50,"ts":"2023-11-14T22:13:20.073000000Z","kind":"alert","rule":"port-scan","title":"TCP port scan","level":"medium","attack":["T1046"],"subject":"192.0.2.10","evidence":{"targets":50,"min_targets":50,"window":{"seconds":60,"start":"2023-11-14T22:13:20.000000000Z","end":"2023-11-14T22:13:20.073000000Z"},"sample_targets":["192.0.2.20:1","192.0.2.20:2","192.0.2.20:3","192.0.2.20:4","192.0.2.20:5","192.0.2.20:6","192.0.2.20:7","192.0.2.20:8","192.0.2.20:9","192.0.2.20:10"]}}
+```
+
+- The thresholds are heuristics, explained in each rule file. Detection rate and false positive
+  rate are not measured yet (see [Numbers](#numbers)).
+- Windows slide over capture timestamps, never the clock of the machine running luminol. A
+  window holds events less than its length apart, and an alert reports the busiest window.
+- Events with no capture time (`"ts": null`) are left out of the port scan and SSH rules.
+- The SSH rule sees a pattern of many SSH connections, as password guessing tools make.
+  luminol cannot see failed logins: the traffic is encrypted.
+- A port scan or SSH alert is one per source (or client and server pair) per capture. A DNS
+  alert is one per distinct name, at the first message that carries it.
+- When the flow table was full, flows that were not tracked produced no event, so port scan and
+  SSH alerts carry `"incomplete": {"flow_packets_dropped": N, "note": "the flow table was full,
+  so rule results may be incomplete"}`. DNS messages are read whether their flow is tracked or
+  not, so DNS alerts do not carry it.
+- An alert's `subject` can be a DNS name, which is attacker-controlled text, escaped like every
+  name in an event.
 
 What does not work yet:
 
@@ -215,13 +253,13 @@ What does not work yet:
   public one.
 - The limits on reassembly (16 KiB per hello, 64 MiB in all) are fixed; there is no flag for
   them yet.
-- No detection rules run.
+- The PQ-readiness report is not written yet, and `luminol summary` does not count alerts yet.
 
 ## Milestones
 
 | Version | Scope | Status |
 |---|---|---|
-| v0.1 | Offline pipeline: pcap → events (DNS, TLS handshake metadata, TCP flags and flows) → four rules (port scan, SSH brute-force pattern, suspicious DNS, PQ-readiness report) → JSONL → CLI summary | in progress: pcap and pcapng reading, packet, protocol and flow counts, and DNS, TCP flow and TLS hello events are done; rules are not |
+| v0.1 | Offline pipeline: pcap → events (DNS, TLS handshake metadata, TCP flags and flows) → four rules (port scan, SSH brute-force pattern, suspicious DNS, PQ-readiness report) → JSONL → CLI summary | in progress: pcap and pcapng reading, packet, protocol and flow counts, DNS, TCP flow and TLS hello events, and the port scan, SSH and DNS rules are done; the PQ-readiness report and the extended summary are not |
 | v0.2 | Tamper-evident store: hash chain, hybrid-signed batches, `luminol verify` | not started |
 | v0.3 | MCP server with a log-poisoning test suite and a short write-up | not started |
 | v0.4 | Benchmarks on public datasets, committed in `bench/` | not started |

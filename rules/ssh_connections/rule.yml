@@ -1,0 +1,30 @@
+# Sigma-style metadata. The detection logic is the ssh_connections detector in luminol-detect.
+title: Many SSH connections from one client to one server
+id: ssh-connections
+status: experimental
+description: >-
+  One client opened many SSH connections to the same server within a short stretch of capture
+  time. This is the pattern of password guessing tools, which reconnect after a few attempts.
+  luminol cannot see failed logins: the traffic is encrypted, so this rule counts connections,
+  not authentication failures. A connection counts as SSH when its client opened with an
+  identification line starting with "SSH-", whatever the port.
+author: Eya Ben Hassine
+date: 2026-12-13
+references:
+  - https://attack.mitre.org/techniques/T1110/
+tags:
+  - attack.credential-access
+  - attack.t1110
+level: medium
+falsepositives:
+  - Automation that opens a new SSH connection per command (configuration management,
+    backups, monitoring).
+  - A user's client reconnecting over an unstable link.
+detection:
+  detector: ssh_connections
+  parameters:
+    # A heuristic, not a measured value. Interactive use opens a handful of connections a
+    # minute at most; guessing tools open many more.
+    min_connections: 10
+    # Sliding window over capture timestamps.
+    window_seconds: 60

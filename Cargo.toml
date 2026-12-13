@@ -24,6 +24,7 @@ indexing_slicing = "deny"
 [workspace.dependencies]
 luminol-core = { path = "crates/luminol-core" }
 luminol-parse = { path = "crates/luminol-parse" }
+luminol-detect = { path = "crates/luminol-detect" }
 
 clap = { version = "4.6", features = ["derive"] }
 etherparse = "0.21"
@@ -32,6 +33,8 @@ pcap-file = "3.0"
 peak_alloc = "0.3"
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 serde = { version = "1.0", features = ["derive"] }
+# Rule files are only read, so the serializer is left out.
+serde-saphyr = { version = "3.0", default-features = false, features = ["deserialize"] }
 serde_json = "1.0"
 thiserror = "2.0"
 # Only the calendar arithmetic is used, so no feature is enabled.

@@ -1,0 +1,317 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+//! The detectors on events built by hand, to reach cases a capture makes awkward: windows
+//! longer than a fixture, events without a time, a full flow table.
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
+
+use luminol_core::{
+    Alert, Dns, DnsQuestion, EndReason, Endpoints, Event, Evidence, Incomplete, Record, TcpFlow,
+    Timestamp,
+};
+use luminol_detect::{Coverage, Engine, MAX_SAMPLE_TARGETS, builtin_rules};
+use proptest::prelude::*;
+
+const SCANNER: [u8; 4] = [198, 51, 100, 7];
+const OTHER: [u8; 4] = [198, 51, 100, 8];
+const SERVER: [u8; 4] = [203, 0, 113, 22];
+
+fn ip(octets: [u8; 4]) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::from(octets))
+}
+
+fn at(millis: u64) -> Option<Timestamp> {
+    Timestamp::from_unix(Duration::from_secs(1_700_000_000) + Duration::from_millis(millis))
+}
+
+/// A flow from `src` to `dst:dport`, with the given handshake flags.
+fn flow(src: [u8; 4], dst: [u8; 4], dport: u16, flags: &str) -> TcpFlow {
+    TcpFlow {
+        endpoints: Endpoints {
+            iface: 0,
+            src: ip(src),
+            sport: 40_000,
+            dst: ip(dst),
+            dport,
+        },
+        end: None,
+        end_reason: EndReason::CaptureEnded,
+        src_packets: 1,
+        dst_packets: 0,
+        src_bytes: 0,
+        dst_bytes: 0,
+        syn: flags.contains('S'),
+        syn_ack: flags.contains('K'),
+        established: flags.contains('E'),
+        fin: false,
+        rst: flags.contains('R'),
+        ssh_banner: None,
+        ssh_banner_truncated: false,
+    }
+}
+
+fn ssh(src: [u8; 4], dst: [u8; 4]) -> TcpFlow {
+    let mut flow = flow(src, dst, 22, "SKE");
+    flow.ssh_banner = Some("SSH-2.0-client".to_owned());
+    flow
+}
+
+fn query(names: &[&str], response: bool) -> Dns {
+    Dns {
+        endpoints: Endpoints {
+            iface: 0,
+            src: ip(if response { SERVER } else { SCANNER }),
+            sport: 53,
+            dst: ip(if response { SCANNER } else { SERVER }),
+            dport: 53,
+        },
+        id: 1,
+        response,
+        opcode: 0,
+        rcode: 0,
+        qdcount: 1,
+        ancount: 0,
+        questions: names
+            .iter()
+            .map(|name| DnsQuestion {
+                name: (*name).to_owned(),
+                truncated: false,
+                qtype: "A".to_owned(),
+            })
+            .collect(),
+        answers: Vec::new(),
+    }
+}
+
+struct Run {
+    alerts: Vec<(Option<Timestamp>, Alert)>,
+    untimed: u64,
+}
+
+fn run(events: Vec<(Option<Timestamp>, Event)>, flow_packets_dropped: u64) -> Run {
+    let mut engine = Engine::new(builtin_rules().unwrap());
+    for (seq, (ts, event)) in (0..).zip(events) {
+        engine.observe(&Record::new(seq, ts, event));
+    }
+    let untimed = engine.untimed_events_excluded();
+    Run {
+        alerts: engine.finish(Coverage {
+            flow_packets_dropped,
+        }),
+        untimed,
+    }
+}
+
+fn rules(run: &Run) -> Vec<&str> {
+    run.alerts
+        .iter()
+        .map(|(_, alert)| alert.rule.as_str())
+        .collect()
+}
+
+/// Probes from `src` to `count` ports of the server, `step` milliseconds apart.
+fn probes(src: [u8; 4], count: u16, step: u64, flags: &str) -> Vec<(Option<Timestamp>, Event)> {
+    (0..count)
+        .map(|port| {
+            (
+                at(u64::from(port) * step),
+                Event::TcpFlow(flow(src, SERVER, port + 1, flags)),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_scan_counts_unanswered_syns_and_syns_reset_before_the_handshake() {
+    let mut events = probes(SCANNER, 25, 10, "S");
+    events.extend(probes(SCANNER, 50, 10, "SKR").into_iter().skip(25));
+    assert_eq!(rules(&run(events, 0)), ["port-scan"]);
+}
+
+#[test]
+fn established_connections_do_not_count_even_when_reset() {
+    let mut events = probes(SCANNER, 49, 10, "S");
+    events.extend(probes(SCANNER, 200, 10, "SKER").into_iter().skip(49));
+    events.extend(probes(SCANNER, 200, 10, "SKE").into_iter().skip(49));
+    assert_eq!(rules(&run(events, 0)), Vec::<&str>::new());
+}
+
+#[test]
+fn a_flow_met_midway_is_no_probe() {
+    // No SYN seen: the capture started after the connection did.
+    assert_eq!(
+        rules(&run(probes(SCANNER, 60, 10, "R"), 0)),
+        Vec::<&str>::new()
+    );
+}
+
+#[test]
+fn a_scan_slower_than_the_window_is_missed() {
+    // Fifty ports 1.25 s apart: at most 48 fit in any 60 s window.
+    let events = probes(SCANNER, 50, 1250, "S");
+    assert_eq!(rules(&run(events, 0)), Vec::<&str>::new());
+
+    let events = probes(SCANNER, 50, 1200, "S");
+    assert_eq!(rules(&run(events, 0)), ["port-scan"]);
+}
+
+#[test]
+fn the_same_target_probed_again_counts_once_and_sources_count_apart() {
+    let mut events = probes(SCANNER, 49, 10, "S");
+    events.extend(probes(SCANNER, 49, 10, "S"));
+    events.extend(probes(OTHER, 49, 10, "S"));
+    assert_eq!(rules(&run(events, 0)), Vec::<&str>::new());
+}
+
+#[test]
+fn a_port_scan_alert_lists_at_most_ten_targets_and_its_busiest_window() {
+    let run = run(probes(SCANNER, 120, 10, "S"), 0);
+    let [(ts, alert)] = run.alerts.as_slice() else {
+        panic!("one alert expected, got {:?}", run.alerts);
+    };
+    let Evidence::PortScan(evidence) = &alert.evidence else {
+        panic!("port scan evidence expected");
+    };
+    assert_eq!(alert.subject, "198.51.100.7");
+    assert_eq!(evidence.targets, 120);
+    assert_eq!(evidence.sample_targets.len(), MAX_SAMPLE_TARGETS);
+    assert_eq!(evidence.sample_targets[0], "203.0.113.22:1");
+    assert_eq!(
+        (evidence.window.start, Some(evidence.window.end)),
+        (at(0).unwrap(), at(1190))
+    );
+    assert_eq!(*ts, at(1190));
+    assert_eq!(evidence.incomplete, None);
+}
+
+#[test]
+fn untimed_flows_are_left_out_of_windows_and_counted() {
+    let mut events = probes(SCANNER, 49, 10, "S");
+    events.push((None, Event::TcpFlow(flow(SCANNER, SERVER, 9999, "S"))));
+    events.push((None, Event::TcpFlow(ssh(SCANNER, SERVER))));
+    // Not a probe and no banner: no windowed rule wanted it.
+    events.push((None, Event::TcpFlow(flow(SCANNER, SERVER, 80, "SKE"))));
+
+    let run = run(events, 0);
+
+    assert_eq!(rules(&run), Vec::<&str>::new());
+    assert_eq!(run.untimed, 2);
+}
+
+#[test]
+fn a_full_flow_table_is_said_on_flow_alerts() {
+    let mut events = probes(SCANNER, 50, 10, "S");
+    events.extend((0..10).map(|index| (at(index), Event::TcpFlow(ssh(OTHER, SERVER)))));
+
+    let run = run(events, 7);
+
+    let expected = Incomplete::from_dropped(7);
+    assert!(expected.is_some());
+    for (_, alert) in &run.alerts {
+        let incomplete = match &alert.evidence {
+            Evidence::PortScan(evidence) => &evidence.incomplete,
+            Evidence::SshConnections(evidence) => &evidence.incomplete,
+            Evidence::SuspiciousDns(_) => panic!("no DNS event was given"),
+        };
+        assert_eq!(*incomplete, expected);
+    }
+    assert_eq!(rules(&run), ["ssh-connections", "port-scan"]);
+}
+
+#[test]
+fn ssh_counts_connections_per_client_and_server_inside_the_window() {
+    let ten = |src, step: u64| -> Vec<_> {
+        (0..10)
+            .map(|index| (at(index * step), Event::TcpFlow(ssh(src, SERVER))))
+            .collect()
+    };
+    assert_eq!(rules(&run(ten(SCANNER, 6000), 0)), ["ssh-connections"]);
+    // The tenth connection comes 63 s after the first.
+    assert_eq!(rules(&run(ten(SCANNER, 7000), 0)), Vec::<&str>::new());
+
+    let mut split = ten(SCANNER, 10);
+    for (index, (_, event)) in split.iter_mut().enumerate() {
+        if index % 2 == 0
+            && let Event::TcpFlow(flow) = event
+        {
+            flow.endpoints.src = ip(OTHER);
+        }
+    }
+    assert_eq!(rules(&run(split, 0)), Vec::<&str>::new());
+
+    let mut no_banner = ten(SCANNER, 10);
+    if let (_, Event::TcpFlow(flow)) = &mut no_banner[0] {
+        flow.ssh_banner = None;
+    }
+    assert_eq!(rules(&run(no_banner, 0)), Vec::<&str>::new());
+}
+
+fn dns_alerts(events: Vec<(Option<Timestamp>, Event)>) -> Vec<Alert> {
+    run(events, 0)
+        .alerts
+        .into_iter()
+        .map(|(_, alert)| alert)
+        .collect()
+}
+
+#[test]
+fn dns_label_length_counts_bytes_not_escaped_text() {
+    // Thirteen escaped bytes are 52 characters of text but 13 bytes of label.
+    let escaped = "\\x00".repeat(13);
+    let alerts = dns_alerts(vec![(at(0), Event::Dns(query(&[&escaped], false)))]);
+    assert!(alerts.is_empty(), "{alerts:?}");
+}
+
+#[test]
+fn an_escaped_dot_does_not_split_a_label() {
+    let name = format!("{}\\x2E{}.example", "a".repeat(20), "b".repeat(20));
+    let alerts = dns_alerts(vec![(at(0), Event::Dns(query(&[&name], false)))]);
+    let [alert] = alerts.as_slice() else {
+        panic!("one alert expected, got {alerts:?}");
+    };
+    let Evidence::SuspiciousDns(evidence) = &alert.evidence else {
+        panic!("DNS evidence expected");
+    };
+    assert_eq!(evidence.label_bytes, 41);
+}
+
+#[test]
+fn a_name_is_reported_once_and_the_client_is_the_side_that_asked() {
+    let name = "a".repeat(45);
+    let alerts = dns_alerts(vec![
+        (None, Event::Dns(query(&[&name], true))),
+        (at(5), Event::Dns(query(&[&name], false))),
+    ]);
+    let [alert] = alerts.as_slice() else {
+        panic!("one alert expected, got {alerts:?}");
+    };
+    let Evidence::SuspiciousDns(evidence) = &alert.evidence else {
+        panic!("DNS evidence expected");
+    };
+    // A response: the client is its destination. A DNS alert needs no time.
+    assert_eq!(evidence.client, ip(SCANNER));
+}
+
+#[test]
+fn a_dns_event_without_a_time_is_not_counted_as_excluded() {
+    let run = run(vec![(None, Event::Dns(query(&["example"], false)))], 0);
+    assert_eq!(run.untimed, 0);
+}
+
+proptest! {
+    #[test]
+    fn dns_alerts_never_outnumber_questions_and_never_panic(
+        names in prop::collection::vec("[a-z0-9.\\\\x]{0,90}", 0..6),
+        response in any::<bool>(),
+    ) {
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let alerts = dns_alerts(vec![(at(0), Event::Dns(query(&refs, response)))]);
+        prop_assert!(alerts.len() <= names.len());
+    }
+}

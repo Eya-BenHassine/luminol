@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use luminol_core::Record;
+use luminol_detect::{Coverage, Engine};
 use luminol_parse::{Options, PcapSummary};
 
 #[derive(Parser)]
@@ -26,13 +28,17 @@ enum Command {
         #[arg(long, default_value_t = Options::DEFAULT_MAX_FLOWS)]
         max_flows: usize,
     },
-    /// Print the events found in a capture file, one JSON object per line
+    /// Print the events found in a capture file, then the alerts, one JSON object per line
     Events {
         /// Capture file, classic pcap or pcapng
         file: PathBuf,
         /// Most TCP and UDP flows tracked at once; packets of further flows are counted as dropped
         #[arg(long, default_value_t = Options::DEFAULT_MAX_FLOWS)]
         max_flows: usize,
+        /// Directory of rules, one subdirectory with a rule.yml per rule, instead of the rules
+        /// built into luminol
+        #[arg(long)]
+        rules: Option<PathBuf>,
     },
 }
 
@@ -46,17 +52,22 @@ fn main() -> ExitCode {
                     ..Options::default()
                 },
             )
-            .map_err(|err| err.to_string())
+            .map_err(|err| format!("{}: {err}", file.display()))
             .inspect(|summary| print!("{summary}"));
             (file, result)
         }
-        Command::Events { file, max_flows } => {
+        Command::Events {
+            file,
+            max_flows,
+            rules,
+        } => {
             let result = events(
                 &file,
                 &Options {
                     max_flows,
                     ..Options::default()
                 },
+                rules.as_deref(),
             );
             (file, result)
         }
@@ -68,22 +79,43 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(message) => {
-            eprintln!("error: {}: {message}", file.display());
+            eprintln!("error: {message}");
             ExitCode::FAILURE
         }
     }
 }
 
-fn events(file: &Path, options: &Options) -> Result<PcapSummary, String> {
+fn events(file: &Path, options: &Options, rules: Option<&Path>) -> Result<PcapSummary, String> {
+    let rules = match rules {
+        Some(dir) => luminol_detect::load_rules(dir),
+        None => luminol_detect::builtin_rules(),
+    }
+    .map_err(|err| format!("rules: {err}"))?;
+    let mut engine = Engine::new(rules);
+
     let mut out = BufWriter::new(io::stdout().lock());
     let mut failure = None;
+    let mut next_seq = 0;
 
     let summary = luminol_parse::analyse_file(file, options, |record| {
+        engine.observe(record);
+        next_seq = record.seq + 1;
         if failure.is_none() {
             failure = luminol_core::write_jsonl(&mut out, record).err();
         }
     })
-    .map_err(|err| err.to_string())?;
+    .map_err(|err| format!("{}: {err}", file.display()))?;
+
+    let coverage = Coverage {
+        flow_packets_dropped: summary.flow_packets_dropped,
+    };
+    for (seq, (ts, alert)) in (next_seq..).zip(engine.finish(coverage)) {
+        if failure.is_some() {
+            break;
+        }
+        let record = Record::new(seq, ts, luminol_core::Event::Alert(alert));
+        failure = luminol_core::write_jsonl(&mut out, &record).err();
+    }
 
     match failure.or_else(|| out.flush().err()) {
         None => Ok(summary),

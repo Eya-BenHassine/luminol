@@ -1,0 +1,34 @@
+# Sigma-style metadata. The detection logic is the suspicious_dns detector in luminol-detect.
+title: DNS name with a long or random-looking label
+id: suspicious-dns
+status: experimental
+description: >-
+  A DNS question names a label that is very long, or long and close to random. Data tunnelled
+  over DNS and names made by domain generation algorithms look like this. Each distinct name
+  gives one alert, at the first message that carries it.
+author: Eya Ben Hassine
+date: 2026-12-13
+references:
+  - https://attack.mitre.org/techniques/T1071/004/
+  - https://attack.mitre.org/techniques/T1568/002/
+tags:
+  - attack.command-and-control
+  - attack.t1071.004
+  - attack.t1568.002
+level: low
+falsepositives:
+  - Content delivery networks and cloud services that put hashes or tokens in host names.
+  - Anti-malware and reputation services that encode lookups as DNS names.
+  - DKIM and other TXT records named after keys.
+detection:
+  detector: suspicious_dns
+  parameters:
+    # Labels may hold 63 bytes (RFC 1035). Names people choose rarely reach 40; encoded data
+    # usually fills labels to the limit.
+    min_label_bytes: 40
+    # Below 20 bytes the entropy of a label says little: short words are already diverse.
+    min_entropy_label_bytes: 20
+    # Shannon entropy in bits per byte. English words in a label sit near 3; random letters
+    # and digits approach log2(36), about 5.2, in long labels, while a 20-byte label can reach
+    # at most log2(20), about 4.3. Both values are heuristics, not measurements.
+    min_entropy: 3.8

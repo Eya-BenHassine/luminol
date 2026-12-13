@@ -72,6 +72,12 @@ These are against A3 and are true of the code today.
   inside a label become `\xNN` (`crates/luminol-core/src/text.rs`). One event is always one line,
   and no name can forge an escape or a label boundary. This protects the format of the log. It does
   not stop a name from reading like an instruction; that is A2 and is addressed in v0.3.
+- **Rules keep bounded state.** The port scan and SSH rules keep one small entry per TCP flow
+  they count, so the flow table bounds them. The DNS rule keeps one alert per distinct name and
+  remembers at most 65,536 names; past that a name may be reported twice, and DNS alerts never
+  outnumber DNS events. Rule files are read at start, at most 64 KiB each, and a file with an
+  unknown field, detector or parameter, an out-of-range threshold or no ATT&CK tag is refused
+  (`crates/luminol-detect/src/rule.rs`).
 - **Property tests on the parser.** They run with `cargo test`, locally and in CI.
   `crates/luminol-parse/tests/summary.rs` holds seven: arbitrary bytes as a pcap or as a pcapng file
   never panic; arbitrary bytes as Ethernet or cooked frames never panic and every frame is counted;
@@ -146,13 +152,21 @@ document, before the matching milestone is called done.
 - **A full flow table costs TLS events too.** A hello in a flow that is not tracked is not read
   and gives no event. Segments that start one are only counted (`tls_hello_segments_untracked`
   in the summary), so a flood of them cannot multiply the output.
+- **Rules see what the traffic shows, forged or not.** A port scan alert names the source
+  address of the SYNs, which an attacker can spoof to blame another host. A scan slower than 50
+  targets a minute, or spread over several source addresses, stays under the threshold, and so
+  do SSH guesses made over fewer than 10 connections a minute or from many clients. DNS names in
+  alerts are attacker-chosen text, escaped as in events. Rule files are trusted configuration:
+  whoever can change them can turn rules off.
 - **Flow tracking trusts the segments it sees.** Sequence numbers are not checked and flows
   never time out, so a forged segment (a RST from a third party, for example) changes what a
   `tcp_flow` event reports, and two connections that reuse an address and port pair are
   reported as one.
 - **Dependencies are trusted.** The lints above cover luminol's own crates. `pcap-file` and
   `etherparse` do the byte-level decoding and are not covered by them; neither are `serde`,
-  `serde_json` and `time`, which write the events and contain `unsafe` code of their own. In
+  `serde_json` and `time`, which write the events and contain `unsafe` code of their own, nor
+  `serde-saphyr` and its dependencies, which read the rule files (`serde-saphyr` forbids `unsafe`
+  code; `encoding_rs`, `smallvec`, `arraydeque` and `simdutf8` under it do not). In
   `pcap-file` 3.0.0 the only `unsafe` code is in its buffered readers, which luminol does not call:
   it frames records itself and uses the crate's header and block parsers. A panic or memory-safety
   bug in a dependency is in scope for a report but is not prevented by anything luminol does today,

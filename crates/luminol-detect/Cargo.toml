@@ -11,3 +11,15 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+luminol-core.workspace = true
+serde.workspace = true
+serde-saphyr.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+etherparse.workspace = true
+luminol-parse.workspace = true
+pcap-file.workspace = true
+proptest.workspace = true
