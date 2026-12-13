@@ -7,10 +7,11 @@ reveal traces in network traffic and to make sure nobody can wipe them later.
 
 Pipeline: **capture → parse → detect → store (tamper-evident) → query (MCP)**.
 
-> **Status: early work in progress.** luminol can read a capture file, count its packets,
-> protocols and flows, report the DNS messages, TCP connections and TLS hellos in it as events,
-> run three detection rules over them and report the post-quantum readiness of each TLS server.
-> The tamper-evident store and the MCP server do not exist yet.
+> **Status: v0.1, the offline pipeline, is done; the rest is planned.** luminol can read a
+> capture file, count its packets, protocols and flows, report the DNS messages, TCP connections
+> and TLS hellos in it as events, run three detection rules over them and report the post-quantum
+> readiness of each TLS server. The tamper-evident store and the MCP server do not exist yet.
+> Detection rate, false positives and throughput are not measured yet.
 > See [What works today](#what-works-today) and [Milestones](#milestones).
 
 ## What it is designed to do
@@ -24,9 +25,9 @@ as a per-server report (see [Post-quantum readiness](#post-quantum-readiness)).
    as a log cut short, is listed in [THREAT_MODEL.md](THREAT_MODEL.md). Attackers erase logs
    ([MITRE ATT&CK T1070](https://attack.mitre.org/techniques/T1070/)); the log should notice.
 2. **Post-quantum readiness map.** The TLS 1.3 ClientHello and ServerHello are readable without
-   decrypting anything. luminol will record which key exchange each connection negotiates and
-   flag classical-only connections as exposed to "harvest now, decrypt later". Hybrid groups such
-   as X25519MLKEM768 will count as post-quantum ready.
+   decrypting anything. luminol records which key exchange each connection negotiates and marks
+   classical-only connections, which are exposed to "harvest now, decrypt later". Hybrid groups
+   such as X25519MLKEM768 count as post-quantum ready.
 3. **An MCP server hardened against log poisoning.** Log fields hold attacker-controlled text: DNS
    names, SNI, user agents. The MCP server will be read-only, will return structured data, will
    mark every log-derived string as untrusted, and will be tested with poisoned logs that try to
@@ -131,8 +132,10 @@ $ cargo run -p luminol-cli -- events tests/fixtures/tcp_handshake_and_dns.pcap
 Every line carries:
 
 - `v`, the schema version, and `seq`, the position of the line in the output, from zero and
-  without gaps. Lines are not in time order: a DNS message is written when it is read, and TCP
-  connections are written at the end of the capture, each with the time of its first packet.
+  without gaps. `seq` is the order in which lines are written, not time order, so `ts` can go
+  backwards from one line to the next: a DNS message is written when it is read, a TCP connection
+  when it ends (at the end of the capture, in v0.1) but with the time of its first packet, and
+  alerts and readiness lines after every event, with the times described below.
 - `ts`, the capture time of the packet in UTC with nanoseconds. It is `null` when the capture
   gives no time, as pcapng simple packet blocks do.
 - `kind`, then `iface` (the pcapng interface, zero in a classic pcap), `src`, `sport`, `dst` and
@@ -228,10 +231,11 @@ checks that the committed files match what it generates. They contain no real tr
 ### Rules
 
 Each rule is a directory under [`rules/`](rules/) holding a `rule.yml` and the captures it is
-tested on: for a detection rule, one that makes it fire and one just under its threshold. A rule file carries Sigma-style metadata
-(title, id, status, ATT&CK tags, level, false positives) and names a detector written in Rust,
-with its thresholds. It is not Sigma: luminol does not evaluate Sigma detection logic. The rules
-are built into the binary; `luminol events --rules <dir>` reads another directory instead.
+tested on: for a detection rule, one that makes it fire and one just under its threshold. A rule
+file carries Sigma-style metadata (title, id, status, ATT&CK tags, level, false positives) and
+names a detector written in Rust, with its thresholds. It is not Sigma: luminol does not evaluate
+Sigma detection logic. The rules are built into the binary; `--rules <dir>`, on `luminol events`
+and `luminol summary`, reads another directory instead.
 
 | Rule | ATT&CK | Fires when |
 |---|---|---|
@@ -254,12 +258,13 @@ $ cargo run -p luminol-cli -- events rules/port_scan/fires.pcap | tail -n 1
 - Events with no capture time (`"ts": null`) are left out of the port scan and SSH rules.
 - The SSH rule sees a pattern of many SSH connections, as password guessing tools make.
   luminol cannot see failed logins: the traffic is encrypted.
-- A port scan or SSH alert is one per source (or client and server pair) per capture. A DNS
-  alert is one per distinct name, at the first message that carries it.
+- A port scan or SSH alert is one per source (or client and server pair) per capture, and its
+  `ts` is the end of the busiest window. A DNS alert is one per distinct name, with the `ts` of
+  the first message that carries it.
 - When the flow table was full, flows that were not tracked produced no event, so port scan and
   SSH alerts carry `"incomplete": {"flow_packets_dropped": N, "note": "the flow table was full,
-  so rule results may be incomplete"}`. DNS messages are read whether their flow is tracked or
-  not, so DNS alerts do not carry it.
+  so rule results may be incomplete"}`. N counts packets of untracked flows, not flows. DNS
+  messages are read whether their flow is tracked or not, so DNS alerts do not carry it.
 - An alert's `subject` can be a DNS name, which is attacker-controlled text, escaped like every
   name in an event.
 
@@ -294,6 +299,11 @@ $ cargo run -p luminol-cli -- events tests/fixtures/tls13_hrr_pq.pcap | tail -n 
 - When the flow table was full, the line carries the same `incomplete` note as flow alerts.
 - Only TLS over TCP is read: servers reached over QUIC, DTLS or STARTTLS do not appear, and a
   server luminol saw no handshake with says nothing about its readiness.
+- Group names and codepoints come from the IANA "TLS Supported Groups" registry (retrieved
+  2026-12-13). Of its post-quantum groups, X25519MLKEM768 is the only one IANA marks
+  Recommended. The two Kyber draft groups, X25519Kyber768Draft00 and SecP256r1Kyber768Draft00,
+  are marked OBSOLETE in the registry; luminol still names them, because servers that select
+  them are what `pq_hybrid_draft` is meant to find.
 - `rules/pq_readiness/servers.pcap` holds one server per category; the report on it and on every
   TLS fixture is checked against snapshots.
 
@@ -327,7 +337,7 @@ What does not work yet:
 
 | Version | Scope | Status |
 |---|---|---|
-| v0.1 | Offline pipeline: pcap → events (DNS, TLS handshake metadata, TCP flags and flows) → four rules (port scan, SSH brute-force pattern, suspicious DNS, PQ-readiness report) → JSONL → CLI summary | in progress: pcap and pcapng reading, packet, protocol and flow counts, DNS, TCP flow and TLS hello events, the port scan, SSH and DNS rules, the PQ-readiness report and the extended summary are done; the docs pass is not |
+| v0.1 | Offline pipeline: pcap → events (DNS, TLS handshake metadata, TCP flags and flows) → four rules (port scan, SSH brute-force pattern, suspicious DNS, PQ-readiness report) → JSONL → CLI summary | done |
 | v0.2 | Tamper-evident store: hash chain, hybrid-signed batches, `luminol verify` | not started |
 | v0.3 | MCP server with a log-poisoning test suite and a short write-up | not started |
 | v0.4 | Benchmarks on public datasets, committed in `bench/` | not started |

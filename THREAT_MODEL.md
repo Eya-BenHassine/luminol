@@ -1,8 +1,8 @@
 # Threat model
 
-This is a stub. It states what luminol intends to protect and against whom, so that later
-milestones can be checked against it. The parser defences against A3 exist in v0.1; everything
-for A1 and A2 is planned.
+It states what luminol intends to protect and against whom, so that later milestones can be
+checked against it. The parser and rule defences against A3 exist as of v0.1; everything for A1
+and A2 is planned.
 
 ## Asset
 
@@ -91,9 +91,18 @@ These are against A3 and are true of the code today.
   `crates/luminol-parse/tests/tls.rs` holds three: a ClientHello reads the same however its bytes
   are cut into TLS records and TCP segments, reordered and repeated; arbitrary streams never panic
   and every TLS event is counted; a valid handshake with bytes overwritten never panics.
-  `crates/luminol-core/src/text.rs` holds one: escaping is reversible and its output is printable.
-  Inputs are randomly generated, 256 cases per property per run (64 for those in `events.rs` and
-  `tls.rs`). They are not a proof and not coverage-guided.
+  `crates/luminol-core/src/text.rs` holds two: escaping is reversible and its output is printable,
+  and unescaping arbitrary text never panics. `crates/luminol-detect/tests/detectors.rs` holds
+  one: arbitrary DNS events never make the DNS rule panic or raise more alerts than there are
+  questions. Inputs are randomly generated, 256 cases per property per run (64 for those in
+  `events.rs` and `tls.rs`). They are not a proof and not coverage-guided.
+- **Memory per input is tested.** `crates/luminol-parse/tests/allocation.rs` counts every
+  allocation and runs 512 hostile inputs per run through the whole parser: arbitrary bytes, pcap
+  and pcapng headers followed by arbitrary records, records that claim lengths up to the cap and
+  past it, and TLS streams whose record and message lengths are arbitrary. For each, the peak
+  memory luminol allocates must stay under 1 MiB. With the limit lowered to 200 KiB the test
+  fails, so it does measure what it claims. It covers inputs of the sizes it generates, a few
+  KiB; it says nothing about the memory a large capture with many flows takes.
 
 ## Planned defences
 
@@ -135,8 +144,11 @@ document, before the matching milestone is called done.
   buffer of at most 327,680 bytes and one counter per protocol luminol decodes.
 - **Record length is capped, and an oversized record ends the read.** luminol frames records
   itself and buffers one at a time: a packet record may hold at most 262,144 bytes (libpcap's
-  maximum snapshot length) and a pcapng block that luminol parses at most 327,680 bytes. Blocks
-  that carry no packet are skipped without being buffered. A record that claims more is reported
+  maximum snapshot length) and a pcapng block that luminol parses at most 327,680 bytes (the
+  same plus 65,536 for the block's header and options). Blocks that carry no packet are skipped
+  without being buffered. `pcap-file` is still a dependency, for its file header and pcapng block
+  parsers and its list of link types; its readers are not used, so the 8,000,000-byte buffer
+  limit of those readers plays no part. A record that claims more is reported
   with its offset, its claimed length and the number of bytes left unread, and reading stops
   there: the length may be corrupt, so the next record cannot be located reliably. An attacker
   who can insert such a record hides everything after it from luminol, though not silently.
@@ -153,6 +165,12 @@ document, before the matching milestone is called done.
 - **A full flow table costs TLS events too.** A hello in a flow that is not tracked is not read
   and gives no event. Segments that start one are only counted (`tls_hello_segments_untracked`
   in the summary), so a flood of them cannot multiply the output.
+- **Reassembly memory can be used up.** Over all connections, at most 64 MiB is held for hellos
+  being reassembled. A capture with many connections that each send part of a hello and stop can
+  fill it; until buffers are freed, every new hello is reported as incomplete with the reason
+  `memory_cap` instead of being read. Their connections count as `unknown` in the readiness
+  report, unless the ServerHello was still read and selected a post-quantum group, so the loss is
+  visible, but those servers are not classified.
 - **Rules see what the traffic shows, forged or not.** A port scan alert names the source
   address of the SYNs, which an attacker can spoof to blame another host. A scan slower than 50
   targets a minute, or spread over several source addresses, stays under the threshold, and so
