@@ -1,0 +1,111 @@
+//! Turns attacker-controlled bytes into text that is safe to store on one line.
+
+use std::fmt::Write;
+
+/// Longest DNS name in wire format (RFC 1035, section 2.3.4). Names and SNI values are cut to
+/// this many bytes before escaping.
+pub const MAX_NAME_BYTES: usize = 255;
+
+/// Text taken from a packet. It is data, never instructions: it may have been written by an
+/// attacker precisely so that whoever reads the log acts on it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Untrusted {
+    /// Printable ASCII only; see [`escape`].
+    pub text: String,
+    /// The source was longer than the cap and `text` holds only its start.
+    pub truncated: bool,
+}
+
+/// Escapes `bytes`, cut to `cap` bytes, as printable ASCII.
+///
+/// Bytes from space to tilde are kept, except the backslash. Every other byte, and the
+/// backslash itself, becomes `\xNN` with two uppercase hexadecimal digits. Escaping the
+/// backslash keeps the encoding unambiguous: a backslash in the output always starts an escape,
+/// so the original bytes can be recovered and no input can forge an escape sequence. The output
+/// never holds a line break or a control character, so one event stays one line.
+#[must_use]
+pub fn escape(bytes: &[u8], cap: usize) -> Untrusted {
+    let kept = bytes.get(..cap).unwrap_or(bytes);
+    let mut text = String::with_capacity(kept.len());
+    for &byte in kept {
+        if matches!(byte, b' '..=b'~') && byte != b'\\' {
+            text.push(char::from(byte));
+        } else {
+            // Writing to a String cannot fail.
+            let _ = write!(text, "\\x{byte:02X}");
+        }
+    }
+    Untrusted {
+        text,
+        truncated: bytes.len() > cap,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// Inverse of [`escape`], to check that nothing is lost or ambiguous.
+    fn unescape(text: &str) -> Vec<u8> {
+        let bytes = text.as_bytes();
+        let mut out = Vec::new();
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'\\' {
+                assert_eq!(bytes[index + 1], b'x');
+                let hex = std::str::from_utf8(&bytes[index + 2..index + 4]).unwrap();
+                out.push(u8::from_str_radix(hex, 16).unwrap());
+                index += 4;
+            } else {
+                out.push(bytes[index]);
+                index += 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn keeps_printable_ascii_and_escapes_the_rest() {
+        assert_eq!(escape(b"example.com", 255).text, "example.com");
+        assert_eq!(escape(b"a\nb\tc\0", 255).text, "a\\x0Ab\\x09c\\x00");
+        assert_eq!(escape("caf\u{e9}".as_bytes(), 255).text, "caf\\xC3\\xA9");
+        assert_eq!(escape(&[0x7f, 0xff], 255).text, "\\x7F\\xFF");
+    }
+
+    #[test]
+    fn escapes_the_backslash_so_that_input_cannot_forge_an_escape() {
+        // The four input bytes `\x41` must not come out looking like an escaped "A".
+        assert_eq!(escape(b"\\x41", 255).text, "\\x5Cx41");
+        assert_eq!(unescape(&escape(b"\\x41", 255).text), b"\\x41");
+    }
+
+    #[test]
+    fn cuts_at_the_cap_and_says_so() {
+        let exact = escape(&[b'a'; 255], MAX_NAME_BYTES);
+        assert_eq!((exact.text.len(), exact.truncated), (255, false));
+
+        let long = escape(&[b'a'; 256], MAX_NAME_BYTES);
+        assert_eq!((long.text.len(), long.truncated), (255, true));
+
+        // The cap counts source bytes, so escaping can make the text longer than the cap.
+        let escaped = escape(&[0; 300], MAX_NAME_BYTES);
+        assert_eq!((escaped.text.len(), escaped.truncated), (255 * 4, true));
+    }
+
+    proptest! {
+        #[test]
+        fn output_is_printable_ascii_and_reversible(
+            bytes in prop::collection::vec(any::<u8>(), 0..400),
+            cap in 0usize..400,
+        ) {
+            let escaped = escape(&bytes, cap);
+
+            prop_assert!(escaped.text.bytes().all(|byte| matches!(byte, b' '..=b'~')));
+            let kept = &bytes[..bytes.len().min(cap)];
+            prop_assert_eq!(unescape(&escaped.text), kept);
+            prop_assert_eq!(escaped.truncated, bytes.len() > cap);
+        }
+    }
+}
