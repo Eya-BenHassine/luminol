@@ -28,6 +28,8 @@ luminol-parse = { path = "crates/luminol-parse" }
 clap = { version = "4.6", features = ["derive"] }
 etherparse = "0.21"
 pcap-file = "3.0"
+# Tests only: measures the peak memory of a parser run.
+peak_alloc = "0.3"
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

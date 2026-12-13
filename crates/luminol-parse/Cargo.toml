@@ -19,4 +19,5 @@ pcap-file.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+peak_alloc.workspace = true
 proptest.workspace = true
