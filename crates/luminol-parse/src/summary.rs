@@ -503,29 +503,94 @@ impl PcapSummary {
     }
 }
 
-impl fmt::Display for PcapSummary {
+impl PcapSummary {
+    /// The counts part of the report: packets, protocols, flows and events.
+    #[must_use]
+    pub fn counts(&self) -> impl fmt::Display + '_ {
+        Counts(self)
+    }
+
+    /// The notes part of the report: one line for each thing that was left out or not read,
+    /// and nothing when everything was read.
+    #[must_use]
+    pub fn notes(&self) -> impl fmt::Display + '_ {
+        Notes(self)
+    }
+}
+
+struct Counts<'a>(&'a PcapSummary);
+
+impl fmt::Display for Counts<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "packets:     {}", self.packets)?;
-        writeln!(f, "malformed:   {}", self.malformed)?;
-        writeln!(f, "unsupported: {}", self.unsupported)?;
+        let summary = self.0;
+        writeln!(f, "packets:     {}", summary.packets)?;
+        writeln!(f, "malformed:   {}", summary.malformed)?;
+        writeln!(f, "unsupported: {}", summary.unsupported)?;
         writeln!(f, "protocols:")?;
-        for (protocol, count) in &self.protocols {
+        for (protocol, count) in &summary.protocols {
             writeln!(f, "  {protocol:<9}{count}")?;
         }
         writeln!(f, "flows:")?;
-        writeln!(f, "  {:<9}{}", Protocol::Tcp, self.tcp_flows)?;
-        writeln!(f, "  {:<9}{}", Protocol::Udp, self.udp_flows)?;
-        if self.flow_packets_dropped > 0 {
+        writeln!(f, "  {:<9}{}", Protocol::Tcp, summary.tcp_flows)?;
+        writeln!(f, "  {:<9}{}", Protocol::Udp, summary.udp_flows)?;
+        writeln!(f, "events:")?;
+        for (kind, count) in [
+            ("dns", summary.dns_events),
+            ("tcp_flow", summary.tcp_flows),
+            ("tls_client_hello", summary.tls_client_hello_events),
+            ("tls_server_hello", summary.tls_server_hello_events),
+            ("tls_incomplete", summary.tls_incomplete_events),
+        ] {
+            writeln!(f, "  {kind:<17}{count}")?;
+        }
+        Ok(())
+    }
+}
+
+struct Notes<'a>(&'a PcapSummary);
+
+impl fmt::Display for Notes<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let summary = self.0;
+        if summary.flow_packets_dropped > 0 {
             writeln!(
                 f,
                 "flow table full: {} packets belonged to flows that were not tracked; \
                  flow counts are a lower bound",
-                self.flow_packets_dropped
+                summary.flow_packets_dropped
             )?;
         }
-        if self.blocks_skipped > 0 {
-            writeln!(f, "blocks skipped: {}", self.blocks_skipped)?;
+        if summary.tls_hello_segments_untracked > 0 {
+            writeln!(
+                f,
+                "tls hellos not read: {} segments started a hello in a flow that was not tracked",
+                summary.tls_hello_segments_untracked
+            )?;
+        }
+        if summary.untimed_packets > 0 {
+            writeln!(
+                f,
+                "untimed packets: {} have no capture time; their events are left out of \
+                 time-window rules",
+                summary.untimed_packets
+            )?;
+        }
+        if summary.dns_unparsed > 0 {
+            writeln!(
+                f,
+                "dns not parsed: {} payloads on port 53 are not DNS messages",
+                summary.dns_unparsed
+            )?;
+        }
+        if summary.blocks_skipped > 0 {
+            writeln!(f, "blocks skipped: {}", summary.blocks_skipped)?;
         }
         Ok(())
+    }
+}
+
+impl fmt::Display for PcapSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}{}", self.counts(), self.notes())
     }
 }

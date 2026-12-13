@@ -142,8 +142,39 @@ protocols:
 flows:
   TCP      2
   UDP      1
+events:
+  dns              0
+  tcp_flow         2
+  tls_client_hello 0
+  tls_server_hello 0
+  tls_incomplete   0
 "
     );
+}
+
+#[test]
+fn notes_say_what_was_left_out_and_nothing_otherwise() {
+    assert_eq!(PcapSummary::default().notes().to_string(), "");
+
+    let summary = PcapSummary {
+        flow_packets_dropped: 4,
+        tls_hello_segments_untracked: 2,
+        untimed_packets: 3,
+        dns_unparsed: 5,
+        blocks_skipped: 1,
+        ..PcapSummary::default()
+    };
+    assert_eq!(
+        summary.notes().to_string(),
+        "\
+flow table full: 4 packets belonged to flows that were not tracked; flow counts are a lower bound
+tls hellos not read: 2 segments started a hello in a flow that was not tracked
+untimed packets: 3 have no capture time; their events are left out of time-window rules
+dns not parsed: 5 payloads on port 53 are not DNS messages
+blocks skipped: 1
+"
+    );
+    assert!(summary.to_string().ends_with(&summary.notes().to_string()));
 }
 
 fn summarise_frames(frames: &[Vec<u8>]) -> PcapSummary {

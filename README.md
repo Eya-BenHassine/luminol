@@ -44,7 +44,9 @@ people's traffic, bypassing encryption, or attacking hosts.
 ### Summary
 
 `luminol summary` reads a capture file, classic pcap or pcapng, and prints how many packets it
-holds, which protocol headers were decoded, and how many TCP and UDP flows it contains:
+holds, which protocol headers were decoded, how many TCP and UDP flows it contains, how many
+events of each kind it produced, how many alerts each rule raised and how many TLS servers fall
+in each post-quantum readiness category:
 
 ```console
 $ cargo run -p luminol-cli -- summary tests/fixtures/tcp_handshake_and_dns.pcap
@@ -59,6 +61,23 @@ protocols:
 flows:
   TCP      1
   UDP      1
+events:
+  dns              2
+  tcp_flow         1
+  tls_client_hello 0
+  tls_server_hello 0
+  tls_incomplete   0
+alerts:
+  port-scan        0
+  ssh-connections  0
+  suspicious-dns   0
+pq readiness, servers by category:
+  pq_hybrid                 0
+  pq_only                   0
+  pq_hybrid_draft           0
+  classical_server_declined 0
+  classical_client_no_pq    0
+  unknown                   0
 ```
 
 How the counts are defined:
@@ -82,6 +101,19 @@ How the counts are defined:
 - In a pcapng file, blocks that carry no packet (name resolution, statistics, custom and unknown
   block types) are skipped and counted on a `blocks skipped` line. A packet block that names an
   interface the file never declared counts as malformed.
+- `--rules <dir>` takes the rules from a directory instead of the built-in ones (see
+  [Rules](#rules)); the `alerts` section then lists those rules.
+
+After the counts, a note is printed for each thing that was left out, and only when it happened:
+
+| Note | Meaning |
+|---|---|
+| `flow table full: N packets belonged to flows that were not tracked; flow counts are a lower bound` | The flow table reached `--max-flows`; N counts packets, not flows. |
+| `tls hellos not read: N segments started a hello in a flow that was not tracked` | Those hellos produced no TLS event. |
+| `untimed packets: N have no capture time; their events are left out of time-window rules` | Packets from pcapng simple packet blocks. |
+| `dns not parsed: N payloads on port 53 are not DNS messages` | No event was produced for them. |
+| `untimed events: M left out of time-window rules` | Events the rules skipped because they carry no time. |
+| `rule results may be incomplete: the flow table was full` | Rules that read TCP flows may have missed some. |
 
 ### Events
 
@@ -109,7 +141,7 @@ Every line carries:
 How a `dns` event is produced:
 
 - A UDP payload is read as DNS when one of its ports is 53. A payload on that port that does not
-  parse produces no event and is counted (the count is not printed by `luminol summary` yet).
+  parse produces no event and is counted on the `dns not parsed` line of `luminol summary`.
 - `questions` holds at most 4 entries and `answers` at most 32. `qdcount` and `ancount` are the
   numbers the message announces, so a shorter list is visible. When the capture holds only the
   start of a message, the answers that are whole are reported.
@@ -289,13 +321,12 @@ What does not work yet:
   public one.
 - The limits on reassembly (16 KiB per hello, 64 MiB in all) are fixed; there is no flag for
   them yet.
-- `luminol summary` does not count alerts or readiness categories yet.
 
 ## Milestones
 
 | Version | Scope | Status |
 |---|---|---|
-| v0.1 | Offline pipeline: pcap → events (DNS, TLS handshake metadata, TCP flags and flows) → four rules (port scan, SSH brute-force pattern, suspicious DNS, PQ-readiness report) → JSONL → CLI summary | in progress: pcap and pcapng reading, packet, protocol and flow counts, DNS, TCP flow and TLS hello events, the port scan, SSH and DNS rules and the PQ-readiness report are done; the extended summary is not |
+| v0.1 | Offline pipeline: pcap → events (DNS, TLS handshake metadata, TCP flags and flows) → four rules (port scan, SSH brute-force pattern, suspicious DNS, PQ-readiness report) → JSONL → CLI summary | in progress: pcap and pcapng reading, packet, protocol and flow counts, DNS, TCP flow and TLS hello events, the port scan, SSH and DNS rules, the PQ-readiness report and the extended summary are done; the docs pass is not |
 | v0.2 | Tamper-evident store: hash chain, hybrid-signed batches, `luminol verify` | not started |
 | v0.3 | MCP server with a log-poisoning test suite and a short write-up | not started |
 | v0.4 | Benchmarks on public datasets, committed in `bench/` | not started |
