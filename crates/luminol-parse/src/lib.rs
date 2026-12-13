@@ -1,5 +1,6 @@
 //! Offline pcap parsing: packets, flows and events.
 
+mod capture;
 mod error;
 mod summary;
 

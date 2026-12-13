@@ -9,6 +9,13 @@ use std::time::Duration;
 
 use etherparse::{IpNumber, PacketBuilder};
 use pcap_file::pcap::{PcapHeader, PcapPacket, PcapWriter};
+use pcap_file::pcapng::PcapNgWriter;
+use pcap_file::pcapng::blocks::enhanced_packet::EnhancedPacketBlock;
+use pcap_file::pcapng::blocks::interface_description::{
+    InterfaceDescriptionBlock, InterfaceDescriptionOption, InterfaceTsResolution,
+};
+use pcap_file::pcapng::blocks::simple_packet::SimplePacketBlock;
+use pcap_file::pcapng::blocks::unknown::UnknownBlock;
 use pcap_file::{DataLink, Endianness};
 
 const CLIENT_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x01];
@@ -30,6 +37,7 @@ const BASE_TIME: Duration = Duration::from_secs(1_700_000_000);
 
 pub const TCP_HANDSHAKE_AND_DNS: &str = "tcp_handshake_and_dns.pcap";
 pub const MIXED_V6_ARP: &str = "mixed_v6_arp.pcap";
+pub const MULTI_IFACE: &str = "multi_iface.pcapng";
 
 pub fn fixture_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -48,6 +56,7 @@ pub fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
             MIXED_V6_ARP,
             pcap(DataLink::ETHERNET, &mixed_v6_arp_frames()),
         ),
+        (MULTI_IFACE, pcapng(&multi_iface_blocks())),
     ]
 }
 
@@ -264,5 +273,140 @@ pub fn cut_ipv4_frame() -> Vec<u8> {
 fn build(write: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
     let mut frame = Vec::new();
     write(&mut frame);
+    frame
+}
+
+/// One block of a pcapng section, in the order it is written.
+pub enum NgBlock {
+    Interface {
+        link: DataLink,
+        nanoseconds: bool,
+    },
+    Packet {
+        interface: u32,
+        frame: Vec<u8>,
+    },
+    SimplePacket(Vec<u8>),
+    /// Written with the given type and body, whatever they are.
+    Raw {
+        block_type: u32,
+        body: Vec<u8>,
+    },
+}
+
+/// A block type from the range reserved for local use, which no reader knows.
+pub const LOCAL_USE_BLOCK: u32 = 0x8000_0001;
+
+/// Writes a little-endian pcapng section. Packets are one millisecond apart; those on a
+/// nanosecond interface get 7 ns added so that the finer resolution is visible.
+pub fn pcapng(blocks: &[NgBlock]) -> Vec<u8> {
+    let mut writer = PcapNgWriter::with_endianness(Vec::new(), Endianness::Little).unwrap();
+    let mut nanosecond_interfaces = Vec::new();
+    for (index, block) in blocks.iter().enumerate() {
+        match block {
+            NgBlock::Interface { link, nanoseconds } => {
+                let mut interface = InterfaceDescriptionBlock::new(*link, 65535);
+                if *nanoseconds {
+                    interface
+                        .options
+                        .push(InterfaceDescriptionOption::IfTsResol(
+                            InterfaceTsResolution::NANO,
+                        ));
+                }
+                nanosecond_interfaces.push(*nanoseconds);
+                writer.write_pcapng_block(interface).unwrap();
+            }
+            NgBlock::Packet { interface, frame } => {
+                let mut timestamp = BASE_TIME + Duration::from_millis(index as u64);
+                if nanosecond_interfaces[*interface as usize] {
+                    timestamp += Duration::from_nanos(7);
+                }
+                writer
+                    .write_pcapng_block(EnhancedPacketBlock {
+                        interface_id: *interface,
+                        timestamp,
+                        original_len: u32::try_from(frame.len()).unwrap(),
+                        data: frame.into(),
+                        options: vec![],
+                    })
+                    .unwrap();
+            }
+            NgBlock::SimplePacket(frame) => {
+                writer
+                    .write_pcapng_block(SimplePacketBlock {
+                        original_len: u32::try_from(frame.len()).unwrap(),
+                        data: frame.into(),
+                    })
+                    .unwrap();
+            }
+            NgBlock::Raw { block_type, body } => {
+                let length = u32::try_from(body.len() + 12).unwrap();
+                writer
+                    .write_pcapng_block(UnknownBlock::new(*block_type, length, body))
+                    .unwrap();
+            }
+        }
+    }
+    writer.into_inner()
+}
+
+/// Two interfaces with different link types and timestamp resolutions, a simple packet block
+/// and a block of unknown type: 4 packets, 2 of them on the Linux cooked v2 interface.
+pub fn multi_iface_blocks() -> Vec<NgBlock> {
+    let frames = mixed_v6_arp_frames();
+    vec![
+        NgBlock::Interface {
+            link: DataLink::ETHERNET,
+            nanoseconds: false,
+        },
+        NgBlock::Interface {
+            link: DataLink::LINUX_SLL2,
+            nanoseconds: true,
+        },
+        // TCP SYN.
+        NgBlock::Packet {
+            interface: 0,
+            frame: frames[5].clone(),
+        },
+        NgBlock::Packet {
+            interface: 1,
+            frame: sll2_udp_frame(CLIENT_V4, SERVER_V4, 40000, 5683, b"ping"),
+        },
+        NgBlock::Raw {
+            block_type: LOCAL_USE_BLOCK,
+            body: b"luminol!".to_vec(),
+        },
+        // ARP request, on the first interface as every simple packet is.
+        NgBlock::SimplePacket(frames[0].clone()),
+        NgBlock::Packet {
+            interface: 1,
+            frame: sll2_udp_frame(SERVER_V4, CLIENT_V4, 5683, 40000, b"pong"),
+        },
+    ]
+}
+
+/// A UDP packet behind a Linux cooked capture v2 header (LINKTYPE_LINUX_SLL2).
+pub fn sll2_udp_frame(
+    source: [u8; 4],
+    destination: [u8; 4],
+    source_port: u16,
+    destination_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut frame = [
+        &[0x08, 0x00][..], // protocol type: IPv4
+        &[0, 0],           // reserved
+        &[0, 0, 0, 2],     // interface index
+        &[0, 1],           // ARPHRD type: Ethernet
+        &[0],              // packet type: sent to us
+        &[6],              // link-layer address length
+        &CLIENT_MAC,
+        &[0, 0],
+    ]
+    .concat();
+    PacketBuilder::ipv4(source, destination, 64)
+        .udp(source_port, destination_port)
+        .write(&mut frame, payload)
+        .unwrap();
     frame
 }

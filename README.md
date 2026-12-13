@@ -38,7 +38,7 @@ people's traffic, bypassing encryption, or attacking hosts.
 
 ## What works today
 
-`luminol summary` reads a capture file and prints how many packets it holds, which protocol
+`luminol summary` reads a capture file, classic pcap or pcapng, and prints how many packets it holds, which protocol
 headers were decoded, and how many TCP and UDP flows it contains:
 
 ```console
@@ -69,16 +69,19 @@ How the counts are defined:
   fragment. A packet is never both malformed and unsupported.
 - If the file ends inside a record, or holds a record too large to read, luminol prints a
   warning, reports the records before it and stops there.
+- In a pcapng file, blocks that carry no packet (name resolution, statistics, custom and unknown
+  block types) are skipped and counted on a `blocks skipped` line. A packet block that names an
+  interface the file never declared counts as malformed.
 
-The two captures in `tests/fixtures/` are hand-made by the test suite, which also checks that the
+The captures in `tests/fixtures/` are hand-made by the test suite, which also checks that the
 committed files match what it generates. They contain no real traffic.
 
 What does not work yet:
 
-- **pcapng files** are rejected with a clear error. Wireshark saves pcapng by default; until
-  support lands, save as "Wireshark/tcpdump/... - pcap" or convert with `editcap -F pcap`.
-- **Link types other than Ethernet** are rejected, including Linux cooked captures
-  (`tcpdump -i any`).
+- **Link types other than Ethernet** are not decoded, including Linux cooked captures
+  (`tcpdump -i any`). A classic pcap with such a link type is rejected; in a pcapng file, where
+  each interface has its own link type, the packets of such an interface count as unsupported.
+- In pcapng files, the obsolete packet block (type 2) is skipped rather than read.
 - Flows have no timeouts and no TCP state tracking: a reused address and port pair counts as the
   same flow. Memory for the flow table is not capped yet (see
   [THREAT_MODEL.md](THREAT_MODEL.md)).
@@ -89,7 +92,7 @@ What does not work yet:
 
 | Version | Scope | Status |
 |---|---|---|
-| v0.1 | Offline pipeline: pcap → events (DNS, TLS handshake metadata, TCP flags and flows) → four rules (port scan, SSH brute-force pattern, suspicious DNS, PQ-readiness report) → JSONL → CLI summary | in progress: pcap reading and packet, protocol and flow counts are done |
+| v0.1 | Offline pipeline: pcap → events (DNS, TLS handshake metadata, TCP flags and flows) → four rules (port scan, SSH brute-force pattern, suspicious DNS, PQ-readiness report) → JSONL → CLI summary | in progress: pcap and pcapng reading and packet, protocol and flow counts are done |
 | v0.2 | Tamper-evident store: hash chain, hybrid-signed batches, `luminol verify` | not started |
 | v0.3 | MCP server with a log-poisoning test suite and a short write-up | not started |
 | v0.4 | Benchmarks on public datasets, committed in `bench/` | not started |

@@ -4,6 +4,7 @@ target/
 *.pcap
 *.pcapng
 !tests/fixtures/*.pcap
+!tests/fixtures/*.pcapng
 
 .env*
 keys/

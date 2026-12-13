@@ -47,13 +47,13 @@ These are against A3 and are true of the code today.
 - **Bad frames are counted, not fatal.** A frame that does not parse is counted as malformed and
   a well-formed frame luminol does not decode is counted as unsupported; reading continues with
   the next record. A file that ends inside a record, or holds a record that breaks the pcap
-  format, yields the counts up to that point with the `truncated` flag set. A file that is not a
-  classic Ethernet pcap returns a typed error. All of this is in
-  `crates/luminol-parse/src/summary.rs`.
-- **Property tests on the parser.** `crates/luminol-parse/tests/summary.rs` runs three properties
-  with `cargo test`, locally and in CI: arbitrary bytes as a file never panic; arbitrary bytes as
-  frames never panic and every frame is counted; valid frames with random bytes overwritten and
-  the tail cut off never panic and every frame is counted. These are property tests with randomly
+  format, yields the counts up to that point with the `truncated` flag set. A file that is
+  neither a pcap nor a pcapng capture returns a typed error. This is in
+  `crates/luminol-parse/src/capture.rs` and `summary.rs`.
+- **Property tests on the parser.** `crates/luminol-parse/tests/summary.rs` runs five properties
+  with `cargo test`, locally and in CI: arbitrary bytes as a pcap or as a pcapng file never
+  panic; arbitrary bytes as frames never panic and every frame is counted; valid frames, and a
+  valid pcapng file, with random bytes overwritten and the tail cut off never panic. These are property tests with randomly
   generated inputs, 256 cases per property per run. They are not a proof and not coverage-guided.
 
 ## Planned defences

@@ -16,9 +16,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Print packet, protocol and flow counts for a pcap file
+    /// Print packet, protocol and flow counts for a capture file
     Summary {
-        /// Classic pcap file with an Ethernet link type
+        /// Capture file, classic pcap or pcapng
         file: PathBuf,
     },
 }

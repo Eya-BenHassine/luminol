@@ -10,6 +10,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::fs;
 
+use common::NgBlock;
 use luminol_parse::{ParseError, PcapSummary, Protocol, summarise, summarise_file};
 use pcap_file::DataLink;
 use proptest::prelude::*;
@@ -54,6 +55,7 @@ fn summarises_tcp_handshake_and_dns() {
             ]),
             tcp_flows: 1,
             udp_flows: 1,
+            blocks_skipped: 0,
             truncated: false,
         }
     );
@@ -80,6 +82,7 @@ fn summarises_mixed_traffic_with_unsupported_and_malformed_frames() {
             ]),
             tcp_flows: 2,
             udp_flows: 1,
+            blocks_skipped: 0,
             truncated: false,
         }
     );
@@ -181,13 +184,71 @@ fn accepts_a_capture_without_packets() {
 }
 
 #[test]
-fn rejects_pcapng() {
+fn summarises_pcapng_with_several_interfaces() {
+    let summary = summarise_file(&common::fixture_path(common::MULTI_IFACE)).unwrap();
+
+    assert_eq!(
+        summary,
+        PcapSummary {
+            packets: 4,
+            malformed: 0,
+            unsupported: 2,
+            protocols: counts(&[
+                (Protocol::Ethernet, 2),
+                (Protocol::Arp, 1),
+                (Protocol::Ipv4, 1),
+                (Protocol::Tcp, 1),
+            ]),
+            tcp_flows: 1,
+            udp_flows: 0,
+            blocks_skipped: 1,
+            truncated: false,
+        }
+    );
+}
+
+#[test]
+fn counts_a_pcapng_packet_on_an_undeclared_interface_as_malformed() {
+    let mut body = 9u32.to_le_bytes().to_vec(); // interface 9 of 1
+    body.extend_from_slice(&[0; 16]); // timestamp, captured length, original length
+    let bytes = common::pcapng(&[
+        NgBlock::Interface {
+            link: DataLink::ETHERNET,
+            nanoseconds: false,
+        },
+        NgBlock::Raw {
+            block_type: 6,
+            body,
+        },
+        NgBlock::SimplePacket(common::lldp_frame()),
+    ]);
+
+    let summary = summarise(bytes.as_slice()).unwrap();
+
+    assert_eq!((summary.packets, summary.malformed), (2, 1));
+    assert_eq!(summary.unsupported, 1);
+    assert!(!summary.truncated);
+}
+
+#[test]
+fn reports_a_truncated_pcapng_block() {
+    let mut bytes = common::pcapng(&common::multi_iface_blocks());
+    bytes.truncate(bytes.len() - 5);
+
+    let summary = summarise(bytes.as_slice()).unwrap();
+
+    assert_eq!(summary.packets, 3);
+    assert!(summary.truncated);
+}
+
+#[test]
+fn rejects_pcapng_with_an_invalid_section_header() {
     let mut bytes = vec![0x0a, 0x0d, 0x0d, 0x0a];
     bytes.extend_from_slice(&[0; 28]);
 
     assert!(matches!(
         summarise(bytes.as_slice()),
-        Err(ParseError::PcapNgUnsupported)
+        Err(ParseError::InvalidHeader(_))
     ));
 }
 
@@ -247,6 +308,27 @@ proptest! {
     #[test]
     fn arbitrary_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
         let _ = summarise(bytes.as_slice());
+    }
+
+    #[test]
+    fn arbitrary_pcapng_bodies_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
+        let mut file = vec![0x0a, 0x0d, 0x0d, 0x0a];
+        file.extend_from_slice(&bytes);
+        let _ = summarise(file.as_slice());
+    }
+
+    #[test]
+    fn damaged_pcapng_never_panics(
+        edits in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 0..8),
+        cut in any::<prop::sample::Index>(),
+    ) {
+        let mut file = common::pcapng(&common::multi_iface_blocks());
+        for (position, value) in edits {
+            let position = position.index(file.len());
+            file[position] = value;
+        }
+        file.truncate(cut.index(file.len() + 1));
+        let _ = summarise(file.as_slice());
     }
 
     #[test]
