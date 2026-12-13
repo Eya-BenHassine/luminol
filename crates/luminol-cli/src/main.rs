@@ -39,13 +39,25 @@ enum Command {
 fn main() -> ExitCode {
     let (file, result) = match Cli::parse().command {
         Command::Summary { file, max_flows } => {
-            let result = luminol_parse::summarise_file(&file, &Options { max_flows })
-                .map_err(|err| err.to_string())
-                .inspect(|summary| print!("{summary}"));
+            let result = luminol_parse::summarise_file(
+                &file,
+                &Options {
+                    max_flows,
+                    ..Options::default()
+                },
+            )
+            .map_err(|err| err.to_string())
+            .inspect(|summary| print!("{summary}"));
             (file, result)
         }
         Command::Events { file, max_flows } => {
-            let result = events(&file, &Options { max_flows });
+            let result = events(
+                &file,
+                &Options {
+                    max_flows,
+                    ..Options::default()
+                },
+            );
             (file, result)
         }
     };

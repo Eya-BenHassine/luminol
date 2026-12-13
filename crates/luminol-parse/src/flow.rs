@@ -2,7 +2,12 @@
 
 use std::net::IpAddr;
 
-use luminol_core::{Direction, EndReason, Endpoints, TcpFlow, Timestamp, Untrusted, escape};
+use luminol_core::{
+    Direction, EndReason, Endpoints, Event, TcpFlow, Timestamp, TlsClientHello, TlsIncomplete,
+    TlsServerHello, Untrusted, escape,
+};
+
+use crate::tls::{Budget, Found, HelloStream};
 
 /// Longest SSH identification line, CR and LF included (RFC 4253, section 4.2).
 pub const MAX_SSH_BANNER_BYTES: usize = 255;
@@ -13,6 +18,7 @@ pub(crate) type Endpoint = (IpAddr, u16);
 pub(crate) struct Segment<'a> {
     pub from: Endpoint,
     pub to: Endpoint,
+    pub sequence: u32,
     pub syn: bool,
     pub ack: bool,
     pub fin: bool,
@@ -29,6 +35,9 @@ pub(crate) struct TcpState {
     /// `src` has sent payload, so its first bytes have been looked at.
     src_spoke: bool,
     flow: TcpFlow,
+    /// The stream from `src` and the stream from `dst`, for as long as either may still carry
+    /// a TLS hello.
+    tls: Option<Box<[HelloStream; 2]>>,
 }
 
 impl TcpState {
@@ -37,6 +46,8 @@ impl TcpState {
         iface: u32,
         ts: Option<Timestamp>,
         segment: &Segment<'_>,
+        budget: &mut Budget,
+        events: &mut Vec<Event>,
     ) -> Self {
         // A SYN-ACK seen first means the capture missed the SYN: its sender is the side that
         // was connected to. In every other case the side seen first is taken as the opener.
@@ -71,12 +82,20 @@ impl TcpState {
                 ssh_banner: None,
                 ssh_banner_truncated: false,
             },
+            tls: Some(Box::new([HelloStream::new(), HelloStream::new()])),
         };
-        state.update(ts, segment);
+        state.update(ts, segment, budget, events);
         state
     }
 
-    pub(crate) fn update(&mut self, ts: Option<Timestamp>, segment: &Segment<'_>) {
+    /// Takes one segment of the flow. TLS events it completes are added to `events`.
+    pub(crate) fn update(
+        &mut self,
+        ts: Option<Timestamp>,
+        segment: &Segment<'_>,
+        budget: &mut Budget,
+        events: &mut Vec<Event>,
+    ) {
         let flow = &mut self.flow;
         if ts.is_some() {
             flow.end = ts;
@@ -115,14 +134,53 @@ impl TcpState {
         if segment.rst {
             flow.rst.get_or_insert(direction);
         }
+
+        let Some(streams) = self.tls.as_deref_mut() else {
+            return;
+        };
+        let [from_src_stream, from_dst_stream] = streams;
+        let (mine, other) = if from_src {
+            (from_src_stream, from_dst_stream)
+        } else {
+            (from_dst_stream, from_src_stream)
+        };
+
+        let mut data_sequence = segment.sequence;
+        if segment.syn {
+            mine.syn(segment.sequence);
+            // A SYN takes one sequence number, so data sent with it starts one further.
+            data_sequence = data_sequence.wrapping_add(1);
+        }
+        let mut found = Vec::new();
+        mine.data(data_sequence, segment.payload, budget, &mut found);
+
+        let sender = Endpoints {
+            iface: flow.endpoints.iface,
+            src: segment.from.0,
+            sport: segment.from.1,
+            dst: segment.to.0,
+            dport: segment.to.1,
+        };
+        for found in found {
+            // A ServerHello that is not a retry request ends the exchange of hellos.
+            if matches!(&found, Found::ServerHello(hello) if !hello.hello_retry_request) {
+                mine.stop_between_hellos(budget);
+                other.stop_between_hellos(budget);
+            }
+            events.push(tls_event(sender, found));
+        }
+        if mine.is_done() && other.is_done() {
+            self.tls = None;
+        }
     }
 
     pub(crate) fn order(&self) -> u64 {
         self.order
     }
 
-    /// The flow as it stands, with the time of its first packet.
-    pub(crate) fn into_event(self) -> (Option<Timestamp>, TcpFlow) {
+    /// The capture is over. Adds an event for each hello left unfinished, stamped with the
+    /// flow's last packet, then the flow itself, stamped with its first.
+    pub(crate) fn finish(self, events: &mut Vec<(Option<Timestamp>, Event)>) {
         let mut flow = self.flow;
         flow.end_reason = if flow.rst.is_some() {
             EndReason::Rst
@@ -131,7 +189,61 @@ impl TcpState {
         } else {
             EndReason::CaptureEnded
         };
-        (self.start, flow)
+
+        if let Some(streams) = self.tls {
+            let [mut from_src, mut from_dst] = *streams;
+            let to_dst = flow.endpoints;
+            let to_src = Endpoints {
+                iface: to_dst.iface,
+                src: to_dst.dst,
+                sport: to_dst.dport,
+                dst: to_dst.src,
+                dport: to_dst.sport,
+            };
+            for (stream, sender) in [(&mut from_src, to_dst), (&mut from_dst, to_src)] {
+                let mut found = Vec::new();
+                stream.end(&mut found);
+                events.extend(
+                    found
+                        .into_iter()
+                        .map(|found| (flow.end, tls_event(sender, found))),
+                );
+            }
+        }
+        events.push((self.start, Event::TcpFlow(flow)));
+    }
+}
+
+/// Turns what a stream turned up into an event. `sender` is the side the stream came from.
+pub(crate) fn tls_event(sender: Endpoints, found: Found) -> Event {
+    match found {
+        Found::ClientHello(hello) => Event::TlsClientHello(TlsClientHello {
+            endpoints: sender,
+            legacy_version: hello.legacy_version,
+            supported_versions: hello.supported_versions,
+            sni: hello.sni,
+            sni_truncated: hello.sni_truncated,
+            supported_groups: hello.supported_groups,
+            key_share_groups: hello.key_share_groups,
+            lists_truncated: hello.lists_truncated,
+            segments: hello.segments,
+        }),
+        Found::ServerHello(hello) => Event::TlsServerHello(TlsServerHello {
+            endpoints: sender,
+            version: hello.version,
+            hello_retry_request: hello.hello_retry_request,
+            selected_group: hello.selected_group,
+        }),
+        Found::Incomplete {
+            direction,
+            reason,
+            bytes_buffered,
+        } => Event::TlsIncomplete(TlsIncomplete {
+            endpoints: sender,
+            direction,
+            reason,
+            bytes_buffered,
+        }),
     }
 }
 
@@ -162,6 +274,7 @@ mod tests {
         Segment {
             from,
             to: if from == CLIENT { SERVER } else { CLIENT },
+            sequence: 0,
             syn: flags.contains('S'),
             ack: flags.contains('A'),
             fin: flags.contains('F'),
@@ -176,11 +289,22 @@ mod tests {
 
     /// Runs segments one second apart and returns the finished flow.
     fn follow(segments: &[Segment<'_>]) -> (Option<Timestamp>, TcpFlow) {
-        let mut state = TcpState::open(1, 0, ts(100), &segments[0]);
+        let mut budget = Budget::new(usize::MAX);
+        let mut events = Vec::new();
+        let mut state = TcpState::open(1, 0, ts(100), &segments[0], &mut budget, &mut events);
         for (index, segment) in segments.iter().enumerate().skip(1) {
-            state.update(ts(100 + index as u64), segment);
+            state.update(ts(100 + index as u64), segment, &mut budget, &mut events);
         }
-        state.into_event()
+        finished(state)
+    }
+
+    fn finished(state: TcpState) -> (Option<Timestamp>, TcpFlow) {
+        let mut events = Vec::new();
+        state.finish(&mut events);
+        match events.pop() {
+            Some((start, Event::TcpFlow(flow))) => (start, flow),
+            other => panic!("the flow comes last, got {other:?}"),
+        }
     }
 
     #[test]
@@ -299,10 +423,19 @@ mod tests {
 
     #[test]
     fn a_packet_without_a_time_does_not_move_the_end() {
-        let mut state = TcpState::open(1, 0, ts(100), &segment(CLIENT, "S", b""));
-        state.update(None, &segment(SERVER, "SA", b""));
+        let mut budget = Budget::new(usize::MAX);
+        let mut events = Vec::new();
+        let mut state = TcpState::open(
+            1,
+            0,
+            ts(100),
+            &segment(CLIENT, "S", b""),
+            &mut budget,
+            &mut events,
+        );
+        state.update(None, &segment(SERVER, "SA", b""), &mut budget, &mut events);
 
-        let (start, flow) = state.into_event();
+        let (start, flow) = finished(state);
 
         assert_eq!((start, flow.end), (ts(100), ts(100)));
     }

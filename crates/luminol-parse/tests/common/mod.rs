@@ -43,6 +43,11 @@ pub const MIXED_V6_ARP: &str = "mixed_v6_arp.pcap";
 pub const MULTI_IFACE: &str = "multi_iface.pcapng";
 pub const SLL: &str = "sll.pcap";
 pub const IP_FRAGMENTS: &str = "ip_fragments.pcap";
+pub const TLS13_PQ_SPLIT: &str = "tls13_pq_split.pcap";
+pub const TLS13_CLASSICAL: &str = "tls13_classical.pcap";
+pub const TLS13_HRR: &str = "tls13_hrr.pcap";
+pub const TLS_INCOMPLETE: &str = "tls_incomplete.pcap";
+pub const TLS13_RECORD_FRAGMENTS: &str = "tls13_record_fragments.pcap";
 
 pub fn fixture_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -66,6 +71,23 @@ pub fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
         (
             IP_FRAGMENTS,
             pcap(DataLink::ETHERNET, &ip_fragment_frames()),
+        ),
+        (
+            TLS13_PQ_SPLIT,
+            pcap(DataLink::ETHERNET, &tls13_pq_split_frames()),
+        ),
+        (
+            TLS13_CLASSICAL,
+            pcap(DataLink::ETHERNET, &tls13_classical_frames()),
+        ),
+        (TLS13_HRR, pcap(DataLink::ETHERNET, &tls13_hrr_frames())),
+        (
+            TLS_INCOMPLETE,
+            pcap(DataLink::ETHERNET, &tls_incomplete_frames()),
+        ),
+        (
+            TLS13_RECORD_FRAGMENTS,
+            pcap(DataLink::ETHERNET, &tls13_record_fragments_frames()),
         ),
     ]
 }
@@ -561,4 +583,400 @@ pub fn ip_fragment_frames() -> Vec<Vec<u8>> {
     second[FLAGS + 1] = 3;
 
     vec![first, second, datagram(b"whole")]
+}
+
+// TLS group codepoints, from the IANA "TLS Supported Groups" registry.
+pub const SECP256R1: u16 = 23;
+pub const X25519: u16 = 29;
+pub const X25519_MLKEM768: u16 = 4588;
+
+pub const TLS12: u16 = 0x0303;
+pub const TLS13: u16 = 0x0304;
+
+/// Sizes of the key shares, so that the hellos are as long as real ones: an X25519MLKEM768
+/// share is an ML-KEM-768 encapsulation key (1184 bytes) or ciphertext (1088) followed by an
+/// X25519 key (32).
+pub const X25519_SHARE: usize = 32;
+pub const SECP256R1_SHARE: usize = 65;
+pub const X25519_MLKEM768_CLIENT_SHARE: usize = 1216;
+pub const X25519_MLKEM768_SERVER_SHARE: usize = 1120;
+
+pub const RECORD_CHANGE_CIPHER_SPEC: u8 = 20;
+pub const RECORD_HANDSHAKE: u8 = 22;
+pub const RECORD_APPLICATION_DATA: u8 = 23;
+
+/// Largest body of a TLS plaintext record.
+pub const MAX_FRAGMENT: usize = 16_384;
+
+/// Bytes that stand in for random values, session ids, keys and ciphertext. They are a fixed
+/// pattern: no fixture holds key material.
+pub fn filler(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|index| (index as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect()
+}
+
+fn prefixed8(body: &[u8]) -> Vec<u8> {
+    [&[u8::try_from(body.len()).unwrap()][..], body].concat()
+}
+
+fn prefixed16(body: &[u8]) -> Vec<u8> {
+    [&u16::try_from(body.len()).unwrap().to_be_bytes()[..], body].concat()
+}
+
+fn u16s(values: &[u16]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_be_bytes())
+        .collect()
+}
+
+pub fn extension(kind: u16, data: &[u8]) -> Vec<u8> {
+    [&kind.to_be_bytes()[..], &prefixed16(data)].concat()
+}
+
+/// A handshake message: type, length on three bytes, body.
+pub fn handshake(kind: u8, body: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(body.len()).unwrap().to_be_bytes();
+    [&[kind][..], &length[1..], body].concat()
+}
+
+/// Wraps bytes in TLS records of at most `max_fragment` bytes each.
+pub fn tls_records(kind: u8, payload: &[u8], max_fragment: usize) -> Vec<u8> {
+    payload
+        .chunks(max_fragment)
+        .flat_map(|fragment| [&[kind, 3, 3][..], &prefixed16(fragment)].concat())
+        .collect()
+}
+
+/// The record a TLS 1.3 endpoint sends for the benefit of middleboxes.
+pub fn change_cipher_spec() -> Vec<u8> {
+    tls_records(RECORD_CHANGE_CIPHER_SPEC, &[1], MAX_FRAGMENT)
+}
+
+/// A record of the type that carries everything encrypted in TLS 1.3.
+pub fn encrypted_record(len: usize) -> Vec<u8> {
+    tls_records(RECORD_APPLICATION_DATA, &filler(len, 0x5a), MAX_FRAGMENT)
+}
+
+#[derive(Default)]
+pub struct ClientHelloSpec<'a> {
+    pub sni: Option<&'a [u8]>,
+    pub groups: &'a [u16],
+    /// Group and size of each key share.
+    pub key_shares: &'a [(u16, usize)],
+    pub versions: &'a [u16],
+    /// Extensions written as given, after the ones above.
+    pub extra: &'a [(u16, Vec<u8>)],
+    /// Ends the hello after the compression methods, as hellos older than TLS 1.2 may.
+    pub no_extensions: bool,
+}
+
+/// A ClientHello handshake message.
+pub fn client_hello(spec: &ClientHelloSpec<'_>) -> Vec<u8> {
+    let mut extensions = Vec::new();
+    if let Some(name) = spec.sni {
+        let entry = [&[0][..], &prefixed16(name)].concat();
+        extensions.extend(extension(0, &prefixed16(&entry)));
+    }
+    if !spec.groups.is_empty() {
+        extensions.extend(extension(10, &prefixed16(&u16s(spec.groups))));
+    }
+    if !spec.versions.is_empty() {
+        extensions.extend(extension(43, &prefixed8(&u16s(spec.versions))));
+    }
+    if !spec.key_shares.is_empty() {
+        let shares: Vec<u8> = spec
+            .key_shares
+            .iter()
+            .flat_map(|(group, len)| {
+                [&group.to_be_bytes()[..], &prefixed16(&filler(*len, 0x11))].concat()
+            })
+            .collect();
+        extensions.extend(extension(51, &prefixed16(&shares)));
+    }
+    for (kind, data) in spec.extra {
+        extensions.extend(extension(*kind, data));
+    }
+
+    let mut body = [
+        &TLS12.to_be_bytes()[..],
+        &filler(32, 0xc1),                             // random
+        &prefixed8(&filler(32, 0x5e)),                 // session id
+        &prefixed16(&u16s(&[0x1301, 0x1302, 0x1303])), // cipher suites
+        &prefixed8(&[0]),                              // compression: none
+    ]
+    .concat();
+    if !spec.no_extensions {
+        body.extend(prefixed16(&extensions));
+    }
+    handshake(1, &body)
+}
+
+fn server_hello_message(random: &[u8], key_share: &[u8]) -> Vec<u8> {
+    let extensions = [
+        extension(43, &TLS13.to_be_bytes()),
+        extension(51, key_share),
+    ]
+    .concat();
+    let body = [
+        &TLS12.to_be_bytes()[..],
+        random,
+        &prefixed8(&filler(32, 0x5e)), // session id, echoed
+        &[0x13, 0x01],                 // cipher suite
+        &[0],                          // compression: none
+        &prefixed16(&extensions),
+    ]
+    .concat();
+    handshake(2, &body)
+}
+
+/// A TLS 1.3 ServerHello handshake message that selects `group`.
+pub fn server_hello(group: u16, share_len: usize) -> Vec<u8> {
+    let key_share = [
+        &group.to_be_bytes()[..],
+        &prefixed16(&filler(share_len, 0x22)),
+    ]
+    .concat();
+    server_hello_message(&filler(32, 0x51), &key_share)
+}
+
+/// A HelloRetryRequest handshake message that asks for `group`: a ServerHello whose random is
+/// the SHA-256 digest of "HelloRetryRequest" (RFC 8446, section 4.1.3).
+pub fn hello_retry_request(group: u16) -> Vec<u8> {
+    let random = [
+        0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8,
+        0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8,
+        0x33, 0x9c,
+    ];
+    server_hello_message(&random, &group.to_be_bytes())
+}
+
+/// Builds the frames of one TCP connection, keeping the sequence numbers right.
+pub struct Conversation {
+    pub client: ([u8; 4], u16),
+    pub server: ([u8; 4], u16),
+    client_sequence: u32,
+    server_sequence: u32,
+    pub frames: Vec<Vec<u8>>,
+}
+
+impl Conversation {
+    /// A connection from the client to the server, with its three-way handshake done.
+    pub fn open(client_port: u16, server_port: u16) -> Self {
+        let mut conversation = Self::midway(client_port, server_port);
+        let (client, server) = (conversation.client, conversation.server);
+        conversation.frames = vec![
+            tcp_frame(client, server, 999, "S", b""),
+            tcp_frame(server, client, 4999, "SA", b""),
+            tcp_frame(client, server, 1000, "A", b""),
+        ];
+        conversation
+    }
+
+    /// The same connection as seen by a capture that started after its handshake.
+    pub fn midway(client_port: u16, server_port: u16) -> Self {
+        Self {
+            client: (CLIENT_V4, client_port),
+            server: (SERVER_V4, server_port),
+            client_sequence: 1000,
+            server_sequence: 5000,
+            frames: Vec::new(),
+        }
+    }
+
+    pub fn client(&mut self, payload: &[u8]) -> &mut Self {
+        self.frames.push(tcp_frame(
+            self.client,
+            self.server,
+            self.client_sequence,
+            "A",
+            payload,
+        ));
+        self.skip_client(payload.len())
+    }
+
+    pub fn server(&mut self, payload: &[u8]) -> &mut Self {
+        self.frames.push(tcp_frame(
+            self.server,
+            self.client,
+            self.server_sequence,
+            "A",
+            payload,
+        ));
+        self.server_sequence += u32::try_from(payload.len()).unwrap();
+        self
+    }
+
+    /// Bytes the client sent that the capture does not hold.
+    pub fn skip_client(&mut self, len: usize) -> &mut Self {
+        self.client_sequence += u32::try_from(len).unwrap();
+        self
+    }
+
+    /// Sends `payload` from the client in segments that end at the given offsets.
+    pub fn client_segments(&mut self, payload: &[u8], cuts: &[usize]) -> &mut Self {
+        let mut start = 0;
+        for end in cuts.iter().copied().chain([payload.len()]) {
+            self.client(&payload[start..end]);
+            start = end;
+        }
+        self
+    }
+}
+
+/// What a client that supports the hybrid post-quantum group offers.
+pub fn pq_client_hello(sni: &[u8]) -> Vec<u8> {
+    client_hello(&ClientHelloSpec {
+        sni: Some(sni),
+        groups: &[X25519_MLKEM768, X25519, SECP256R1],
+        key_shares: &[
+            (X25519_MLKEM768, X25519_MLKEM768_CLIENT_SHARE),
+            (X25519, X25519_SHARE),
+        ],
+        versions: &[TLS13, TLS12],
+        ..Default::default()
+    })
+}
+
+fn pq_server_flight() -> Vec<u8> {
+    [
+        tls_records(
+            RECORD_HANDSHAKE,
+            &server_hello(X25519_MLKEM768, X25519_MLKEM768_SERVER_SHARE),
+            MAX_FRAGMENT,
+        ),
+        change_cipher_spec(),
+        encrypted_record(64),
+    ]
+    .concat()
+}
+
+/// A TLS 1.3 handshake with X25519MLKEM768. The ClientHello is too long for one segment, as
+/// real ones with a post-quantum key share are: it is cut after 1200 bytes.
+pub fn tls13_pq_split_frames() -> Vec<Vec<u8>> {
+    let hello = tls_records(
+        RECORD_HANDSHAKE,
+        &pq_client_hello(b"pq.example.com"),
+        MAX_FRAGMENT,
+    );
+    let mut conversation = Conversation::open(49200, 443);
+    conversation
+        .client_segments(&hello, &[1200])
+        .server(&pq_server_flight())
+        .client(&[change_cipher_spec(), encrypted_record(48)].concat());
+    conversation.frames
+}
+
+/// A TLS 1.3 handshake in which the client offers no post-quantum group.
+pub fn tls13_classical_frames() -> Vec<Vec<u8>> {
+    let hello = client_hello(&ClientHelloSpec {
+        sni: Some(b"classical.example.com"),
+        groups: &[X25519, SECP256R1],
+        key_shares: &[(X25519, X25519_SHARE)],
+        versions: &[TLS13, TLS12],
+        ..Default::default()
+    });
+    let mut conversation = Conversation::open(49201, 443);
+    conversation
+        .client(&tls_records(RECORD_HANDSHAKE, &hello, MAX_FRAGMENT))
+        .server(
+            &[
+                tls_records(
+                    RECORD_HANDSHAKE,
+                    &server_hello(X25519, X25519_SHARE),
+                    MAX_FRAGMENT,
+                ),
+                change_cipher_spec(),
+                encrypted_record(64),
+            ]
+            .concat(),
+        );
+    conversation.frames
+}
+
+/// A TLS 1.3 handshake in which the client supports X25519MLKEM768 but sends a key share for
+/// X25519 only, and the server answers with a HelloRetryRequest for secp256r1: the client
+/// offered a post-quantum group and the server chose a classical one.
+pub fn tls13_hrr_frames() -> Vec<Vec<u8>> {
+    let hello = |key_share| {
+        client_hello(&ClientHelloSpec {
+            sni: Some(b"hrr.example.com"),
+            groups: &[X25519_MLKEM768, X25519, SECP256R1],
+            key_shares: &[key_share],
+            versions: &[TLS13, TLS12],
+            ..Default::default()
+        })
+    };
+    let mut conversation = Conversation::open(49202, 443);
+    conversation
+        .client(&tls_records(
+            RECORD_HANDSHAKE,
+            &hello((X25519, X25519_SHARE)),
+            MAX_FRAGMENT,
+        ))
+        .server(
+            &[
+                tls_records(
+                    RECORD_HANDSHAKE,
+                    &hello_retry_request(SECP256R1),
+                    MAX_FRAGMENT,
+                ),
+                change_cipher_spec(),
+            ]
+            .concat(),
+        )
+        .client(
+            &[
+                change_cipher_spec(),
+                tls_records(
+                    RECORD_HANDSHAKE,
+                    &hello((SECP256R1, SECP256R1_SHARE)),
+                    MAX_FRAGMENT,
+                ),
+            ]
+            .concat(),
+        )
+        .server(
+            &[
+                tls_records(
+                    RECORD_HANDSHAKE,
+                    &server_hello(SECP256R1, SECP256R1_SHARE),
+                    MAX_FRAGMENT,
+                ),
+                encrypted_record(64),
+            ]
+            .concat(),
+        );
+    conversation.frames
+}
+
+/// A ClientHello sent in three segments, of which the capture holds the first and the last.
+pub fn tls_incomplete_frames() -> Vec<Vec<u8>> {
+    let hello = tls_records(
+        RECORD_HANDSHAKE,
+        &pq_client_hello(b"incomplete.example.com"),
+        MAX_FRAGMENT,
+    );
+    let mut conversation = Conversation::open(49203, 443);
+    conversation
+        .client(&hello[..500])
+        .skip_client(500)
+        .client(&hello[1000..]);
+    conversation.frames
+}
+
+/// A ClientHello spread over TLS records of 400 bytes, sent in two segments that do not end
+/// where the records do.
+pub fn tls13_record_fragments_frames() -> Vec<Vec<u8>> {
+    let hello = tls_records(
+        RECORD_HANDSHAKE,
+        &pq_client_hello(b"fragments.example.com"),
+        400,
+    );
+    let mut conversation = Conversation::open(49204, 443);
+    conversation
+        .client_segments(&hello, &[700])
+        .server(&pq_server_flight());
+    conversation.frames
 }

@@ -8,13 +8,14 @@ reveal traces in network traffic and to make sure nobody can wipe them later.
 Pipeline: **capture → parse → detect → store (tamper-evident) → query (MCP)**.
 
 > **Status: early work in progress.** luminol can read a capture file, count its packets,
-> protocols and flows, and report the DNS messages and TCP connections in it as events. TLS
-> events, detection rules, the tamper-evident store and the MCP server do not exist yet.
+> protocols and flows, and report the DNS messages, TCP connections and TLS hellos in it as
+> events. Detection rules, the tamper-evident store and the MCP server do not exist yet.
 > See [What works today](#what-works-today) and [Milestones](#milestones).
 
 ## What it is designed to do
 
-None of the three is built yet; the milestones say when each lands.
+None of the three is built yet; the milestones say when each lands. For the second, luminol
+already reads the hellos (see [Events](#events)); the map itself is not drawn yet.
 
 1. **Tamper-evident storage.** Every event will be appended to a hash-chained log, and each batch
    will be signed with a hybrid signature: ECDSA (secp256k1, SHA-256) together with ML-DSA-65. An
@@ -83,8 +84,8 @@ How the counts are defined:
 
 ### Events
 
-`luminol events` prints what it found in the capture as JSON, one object per line. Today that is
-DNS messages and TCP connections:
+`luminol events` prints what it found in the capture as JSON, one object per line: DNS messages,
+TCP connections and TLS hellos.
 
 ```console
 $ cargo run -p luminol-cli -- events tests/fixtures/tcp_handshake_and_dns.pcap
@@ -114,6 +115,50 @@ How a `dns` event is produced:
   types outside a short list of names are written as `TYPE<number>`. The authority and
   additional sections are not read.
 
+A TLS handshake gives one line per hello. This capture holds a ClientHello that offers the
+hybrid post-quantum group X25519MLKEM768 and is too long for one TCP segment, and the ServerHello
+that selects the group (the `tcp_flow` line that follows them is left out here):
+
+```console
+$ cargo run -p luminol-cli -- events tests/fixtures/tls13_pq_split.pcap
+{"v":1,"seq":0,"ts":"2023-11-14T22:13:20.004000000Z","kind":"tls_client_hello","iface":0,"src":"192.0.2.10","sport":49200,"dst":"192.0.2.20","dport":443,"legacy_version":"TLS1.2","supported_versions":["TLS1.3","TLS1.2"],"sni":"pq.example.com","supported_groups":[{"id":4588,"name":"X25519MLKEM768"},{"id":29,"name":"x25519"},{"id":23,"name":"secp256r1"}],"key_share_groups":[{"id":4588,"name":"X25519MLKEM768"},{"id":29,"name":"x25519"}],"segments":2}
+{"v":1,"seq":1,"ts":"2023-11-14T22:13:20.005000000Z","kind":"tls_server_hello","iface":0,"src":"192.0.2.20","sport":443,"dst":"192.0.2.10","dport":49200,"version":"TLS1.3","hello_retry_request":false,"selected_group":{"id":4588,"name":"X25519MLKEM768"}}
+```
+
+How the TLS events are produced:
+
+- Nothing is decrypted. ClientHello and ServerHello travel in clear text in every TLS version,
+  and luminol reads only those two messages.
+- No port is assumed. A TCP stream is followed when its first bytes are a TLS handshake record
+  that starts a ClientHello or a ServerHello. TLS that starts after clear text (STARTTLS) is
+  therefore not seen.
+- Segments are put back in order first, retransmissions included, and a hello may be spread
+  over several TCP segments (`segments` says how many) and several TLS records.
+- A `tls_client_hello` reports the legacy version, the `supported_versions`, the server name,
+  the `supported_groups` and the groups a key share was sent for. A group is written as its
+  codepoint and its name in the IANA TLS Supported Groups registry (as of 2026-11-05); a
+  codepoint the registry does not name, GREASE values included, has `"name": null`.
+- A `tls_server_hello` reports the version and the group the server selected. A
+  HelloRetryRequest is a server's choice too: it is reported with
+  `"hello_retry_request": true`, and the second ClientHello and the ServerHello that follow are
+  reported as well. Before TLS 1.3 the group travels in a later message and `selected_group` is
+  `null`.
+- Each list of a ClientHello is cut at 64 entries, and the event then carries
+  `"lists_truncated": true`.
+
+A hello that starts and cannot be read in full is never dropped silently: it becomes a
+`tls_incomplete` event with the `direction` of the hello, the handshake bytes collected so far
+(`bytes_buffered`) and a `reason`:
+
+| `reason` | Meaning |
+|---|---|
+| `gap` | A segment is missing from the capture: more than 32 segments or 16 KiB arrived behind the hole, or the capture ended with the hole still open. |
+| `cap_exceeded` | The hello is longer than 16 KiB (16,384 bytes of handshake message, TLS record headers not counted). It is reported as soon as its length is known and is not buffered. |
+| `capture_ended` | The capture holds no more bytes of the hello: it stops there, or the connection was closed first. |
+| `flow_dropped` | The flow table was full, so the stream was not followed. One event per segment that starts a hello. |
+| `parse_error` | The bytes were all there and are not a well-formed hello. |
+| `memory_cap` | The memory for reassembly, 64 MiB over all connections, was in use. |
+
 How a `tcp_flow` event is produced:
 
 - There is one per tracked TCP flow, in the order the flows began. `ts` is the first packet of
@@ -130,14 +175,14 @@ How a `tcp_flow` event is produced:
   port is assumed. luminol sees that an SSH connection was opened; it cannot see whether a login
   succeeded, because everything after the banner exchange is encrypted.
 
-Names and banners come from the packet, so whoever sent the packet chose them. luminol treats
-them as data:
+Names, server names and banners come from the packet, so whoever sent the packet chose them.
+luminol treats them as data:
 
 - Only printable ASCII is kept. Every other byte, the backslash itself, and a dot inside a DNS
   label are written as `\xNN`. An event is therefore always one line, the original bytes can be
   recovered, and a dot in a name is always a label boundary.
 - A name longer than 255 bytes is cut there and the entry gains `"truncated": true` (or
-  `"data_truncated": true` for a name in `data`).
+  `"data_truncated": true` for a name in `data`, `"sni_truncated": true` for a server name).
 
 Escaping keeps the log well formed. It does not make the text trustworthy: a name can still read
 like an instruction, and anything that reads the log must treat it as data.
@@ -160,14 +205,22 @@ What does not work yet:
   TCP flows that were not tracked produce no event.
 - IP fragments are counted as IPv4 or IPv6 and as unsupported; they are not reassembled.
 - DNS over TCP, multicast DNS (port 5353) and LLMNR (port 5355) are not read yet.
-- TLS handshakes produce no events yet.
+- **QUIC and HTTP/3 are not read.** Their handshake travels over UDP and its first packets are
+  encrypted with keys derived from the packet itself, which luminol does not attempt. TLS seen
+  by luminol is TLS over TCP only, so anything built on these events misses every connection
+  that uses QUIC.
+- DTLS, and TLS that starts after clear text (STARTTLS), are not read.
+- With Encrypted Client Hello, luminol reads the outer hello: the server name it reports is the
+  public one.
+- The limits on reassembly (16 KiB per hello, 64 MiB in all) are fixed; there is no flag for
+  them yet.
 - No detection rules run.
 
 ## Milestones
 
 | Version | Scope | Status |
 |---|---|---|
-| v0.1 | Offline pipeline: pcap → events (DNS, TLS handshake metadata, TCP flags and flows) → four rules (port scan, SSH brute-force pattern, suspicious DNS, PQ-readiness report) → JSONL → CLI summary | in progress: pcap and pcapng reading, packet, protocol and flow counts, and DNS and TCP flow events are done |
+| v0.1 | Offline pipeline: pcap → events (DNS, TLS handshake metadata, TCP flags and flows) → four rules (port scan, SSH brute-force pattern, suspicious DNS, PQ-readiness report) → JSONL → CLI summary | in progress: pcap and pcapng reading, packet, protocol and flow counts, and DNS, TCP flow and TLS hello events are done; rules are not |
 | v0.2 | Tamper-evident store: hash chain, hybrid-signed batches, `luminol verify` | not started |
 | v0.3 | MCP server with a log-poisoning test suite and a short write-up | not started |
 | v0.4 | Benchmarks on public datasets, committed in `bench/` | not started |

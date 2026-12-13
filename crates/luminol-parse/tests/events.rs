@@ -165,7 +165,13 @@ fn a_flow_that_was_not_tracked_gives_no_event() {
         ],
     );
 
-    let (summary, lines) = events(&capture, &Options { max_flows: 1 });
+    let (summary, lines) = events(
+        &capture,
+        &Options {
+            max_flows: 1,
+            ..Options::default()
+        },
+    );
 
     assert_eq!(flow_field(&lines, "dport"), ["23"]);
     assert_eq!((summary.tcp_flows, summary.flow_packets_dropped), (1, 1));
@@ -289,7 +295,13 @@ fn still_reports_dns_when_the_flow_table_is_full() {
         &[common::udp_frame(53124, 53, &common::dns_query())],
     );
 
-    let (summary, lines) = events(&capture, &Options { max_flows: 0 });
+    let (summary, lines) = events(
+        &capture,
+        &Options {
+            max_flows: 0,
+            ..Options::default()
+        },
+    );
 
     assert_eq!(lines.len(), 1);
     assert!(lines[0].contains(r#""kind":"dns""#));
@@ -347,7 +359,10 @@ proptest! {
             .collect();
         let capture = common::pcap(DataLink::ETHERNET, &frames);
 
-        let (summary, lines) = events(&capture, &Options { max_flows });
+        let (summary, lines) = events(&capture, &Options {
+            max_flows,
+            ..Options::default()
+        });
 
         prop_assert_eq!(lines.len() as u64, summary.tcp_flows);
         prop_assert!(summary.tcp_flows <= max_flows as u64);

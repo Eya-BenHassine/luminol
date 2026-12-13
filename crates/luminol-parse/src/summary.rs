@@ -8,14 +8,15 @@ use std::path::Path;
 use std::time::Duration;
 
 use etherparse::{LaxLinkExtSlice, LaxNetSlice, TransportSlice};
-use luminol_core::{Endpoints, Event, Record, Timestamp};
+use luminol_core::{Endpoints, Event, IncompleteReason, Record, Timestamp};
 use pcap_file::DataLink;
 
 use crate::capture::{End, Item, OversizedRecord, read_capture};
 use crate::dns;
 use crate::error::ParseError;
-use crate::flow::{Endpoint, Segment, TcpState};
+use crate::flow::{self, Endpoint, Segment, TcpState};
 use crate::link::{self, Frame};
+use crate::tls::{self, Budget, Found};
 
 /// A protocol header that was decoded in at least one packet.
 ///
@@ -65,16 +66,22 @@ pub struct Options {
     /// Most TCP and UDP flows tracked at once. Each tracked flow costs memory for the whole
     /// run, so this bounds what a capture made of many tiny flows can make luminol allocate.
     pub max_flows: usize,
+    /// Most bytes held at once, over all flows, to put TCP segments back in order and collect
+    /// TLS hellos. One flow can hold about 64 KiB, so without this a capture of many unfinished
+    /// handshakes could claim that much for each tracked flow.
+    pub max_reassembly_bytes: usize,
 }
 
 impl Options {
     pub const DEFAULT_MAX_FLOWS: usize = 1_000_000;
+    pub const DEFAULT_MAX_REASSEMBLY_BYTES: usize = 64 * 1024 * 1024;
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
             max_flows: Self::DEFAULT_MAX_FLOWS,
+            max_reassembly_bytes: Self::DEFAULT_MAX_REASSEMBLY_BYTES,
         }
     }
 }
@@ -112,6 +119,13 @@ pub struct PcapSummary {
     /// UDP payloads to or from port 53 that do not parse as a DNS message. They are counted
     /// here and produce no event.
     pub dns_unparsed: u64,
+    /// TLS ClientHello messages reported as events.
+    pub tls_client_hello_events: u64,
+    /// TLS ServerHello messages reported as events, HelloRetryRequests included.
+    pub tls_server_hello_events: u64,
+    /// TLS hellos that started and could not be read in full. Each is reported as a
+    /// `tls_incomplete` event with its reason.
+    pub tls_incomplete_events: u64,
     /// Well-framed pcapng blocks that carry no packet luminol reads: name resolution, interface
     /// statistics, custom blocks and block types it does not know.
     pub blocks_skipped: u64,
@@ -192,6 +206,8 @@ pub fn analyse<R: Read>(
         summary: PcapSummary::default(),
         flows: HashMap::new(),
         max_flows: options.max_flows,
+        budget: Budget::new(options.max_reassembly_bytes),
+        found: Vec::new(),
         next_seq: 0,
         sink,
     };
@@ -245,12 +261,23 @@ struct Analyser<S> {
     summary: PcapSummary,
     flows: HashMap<FlowKey, FlowState>,
     max_flows: usize,
+    budget: Budget,
+    /// TLS events completed by the segment being read, kept to reuse the allocation.
+    found: Vec<Event>,
     next_seq: u64,
     sink: S,
 }
 
 impl<S: FnMut(&Record)> Analyser<S> {
     fn emit(&mut self, ts: Option<Timestamp>, event: Event) {
+        match &event {
+            Event::Dns(_) => self.summary.dns_events += 1,
+            Event::TlsClientHello(_) => self.summary.tls_client_hello_events += 1,
+            Event::TlsServerHello(_) => self.summary.tls_server_hello_events += 1,
+            Event::TlsIncomplete(_) => self.summary.tls_incomplete_events += 1,
+            // Counted as `tcp_flows` when the flow was opened.
+            Event::TcpFlow(_) => {}
+        }
         let record = Record::new(self.next_seq, ts, event);
         self.next_seq += 1;
         (self.sink)(&record);
@@ -342,6 +369,7 @@ impl<S: FnMut(&Record)> Analyser<S> {
                         &Segment {
                             from: (source, tcp.source_port()),
                             to: (destination, tcp.destination_port()),
+                            sequence: tcp.sequence_number(),
                             syn: tcp.syn(),
                             ack: tcp.ack(),
                             fin: tcp.fin(),
@@ -378,16 +406,50 @@ impl<S: FnMut(&Record)> Analyser<S> {
         {
             Entry::Occupied(mut entry) => {
                 if let FlowState::Tcp(state) = entry.get_mut() {
-                    state.update(ts, segment);
+                    state.update(ts, segment, &mut self.budget, &mut self.found);
                 }
             }
             Entry::Vacant(entry) if tracked < self.max_flows => {
                 let order = self.summary.packets;
-                entry.insert(FlowState::Tcp(TcpState::open(order, iface, ts, segment)));
+                entry.insert(FlowState::Tcp(TcpState::open(
+                    order,
+                    iface,
+                    ts,
+                    segment,
+                    &mut self.budget,
+                    &mut self.found,
+                )));
                 self.summary.tcp_flows += 1;
             }
-            Entry::Vacant(_) => self.summary.flow_packets_dropped += 1,
+            Entry::Vacant(_) => {
+                self.summary.flow_packets_dropped += 1;
+                // The flow is not followed, so a hello that starts here will never be read.
+                // That is said once per such segment, not left unreported.
+                if let Some(direction) = tls::hello_start(segment.payload) {
+                    let sender = Endpoints {
+                        iface,
+                        src: segment.from.0,
+                        sport: segment.from.1,
+                        dst: segment.to.0,
+                        dport: segment.to.1,
+                    };
+                    self.found.push(flow::tls_event(
+                        sender,
+                        Found::Incomplete {
+                            direction,
+                            reason: IncompleteReason::FlowDropped,
+                            bytes_buffered: 0,
+                        },
+                    ));
+                }
+            }
         }
+
+        let mut found = std::mem::take(&mut self.found);
+        for event in found.drain(..) {
+            self.emit(ts, event);
+        }
+        self.found = found;
     }
 
     fn udp(
@@ -418,16 +480,14 @@ impl<S: FnMut(&Record)> Analyser<S> {
                 dport: to.1,
             };
             match dns::parse(endpoints, payload) {
-                Some(dns) => {
-                    self.summary.dns_events += 1;
-                    self.emit(ts, Event::Dns(dns));
-                }
+                Some(dns) => self.emit(ts, Event::Dns(dns)),
                 None => self.summary.dns_unparsed += 1,
             }
         }
     }
 
-    /// Reports every TCP flow, in the order their first packets were read.
+    /// Reports every TCP flow, in the order their first packets were read, each preceded by
+    /// the hellos it left unfinished.
     fn finish(mut self) -> PcapSummary {
         let mut flows: Vec<TcpState> = std::mem::take(&mut self.flows)
             .into_values()
@@ -437,9 +497,12 @@ impl<S: FnMut(&Record)> Analyser<S> {
             })
             .collect();
         flows.sort_by_key(TcpState::order);
+        let mut events = Vec::new();
         for state in flows {
-            let (start, flow) = state.into_event();
-            self.emit(start, Event::TcpFlow(flow));
+            state.finish(&mut events);
+            for (ts, event) in events.drain(..) {
+                self.emit(ts, event);
+            }
         }
         self.summary
     }

@@ -66,6 +66,9 @@ fn summarises_tcp_handshake_and_dns() {
             untimed_packets: 0,
             dns_events: 2,
             dns_unparsed: 0,
+            tls_client_hello_events: 0,
+            tls_server_hello_events: 0,
+            tls_incomplete_events: 0,
             blocks_skipped: 0,
             truncated: false,
             oversized: None,
@@ -102,6 +105,9 @@ fn summarises_mixed_traffic_with_unsupported_and_malformed_frames() {
             untimed_packets: 0,
             dns_events: 0,
             dns_unparsed: 0,
+            tls_client_hello_events: 0,
+            tls_server_hello_events: 0,
+            tls_incomplete_events: 0,
             blocks_skipped: 0,
             truncated: false,
             oversized: None,
@@ -236,6 +242,9 @@ fn summarises_pcapng_with_several_interfaces() {
             untimed_packets: 1,
             dns_events: 0,
             dns_unparsed: 0,
+            tls_client_hello_events: 0,
+            tls_server_hello_events: 0,
+            tls_incomplete_events: 0,
             blocks_skipped: 1,
             truncated: false,
             oversized: None,
@@ -300,6 +309,9 @@ fn summarises_linux_cooked_capture_v1() {
             untimed_packets: 0,
             dns_events: 0,
             dns_unparsed: 0,
+            tls_client_hello_events: 0,
+            tls_server_hello_events: 0,
+            tls_incomplete_events: 0,
             blocks_skipped: 0,
             truncated: false,
             oversized: None,
@@ -483,7 +495,14 @@ fn stops_tracking_new_flows_when_the_flow_table_is_full() {
     let frames = common::mixed_v6_arp_frames();
     let bytes = common::pcap(DataLink::ETHERNET, &frames);
 
-    let capped = summarise_with(bytes.as_slice(), &Options { max_flows: 2 }).unwrap();
+    let capped = summarise_with(
+        bytes.as_slice(),
+        &Options {
+            max_flows: 2,
+            ..Options::default()
+        },
+    )
+    .unwrap();
     let uncapped = summarise(bytes.as_slice()).unwrap();
 
     assert_eq!((capped.udp_flows, capped.tcp_flows), (1, 1));
@@ -499,7 +518,14 @@ fn stops_tracking_new_flows_when_the_flow_table_is_full() {
 fn keeps_counting_packets_of_flows_tracked_before_the_table_filled() {
     let bytes = common::pcap(DataLink::ETHERNET, &common::tcp_handshake_and_dns_frames());
 
-    let summary = summarise_with(bytes.as_slice(), &Options { max_flows: 1 }).unwrap();
+    let summary = summarise_with(
+        bytes.as_slice(),
+        &Options {
+            max_flows: 1,
+            ..Options::default()
+        },
+    )
+    .unwrap();
 
     // The TCP handshake is tracked; both DNS packets belong to the flow that did not fit.
     assert_eq!((summary.tcp_flows, summary.udp_flows), (1, 0));
@@ -642,7 +668,10 @@ proptest! {
         max_flows in 0usize..4,
     ) {
         let bytes = common::pcap(DataLink::ETHERNET, &frames);
-        let summary = summarise_with(bytes.as_slice(), &Options { max_flows }).unwrap();
+        let summary = summarise_with(bytes.as_slice(), &Options {
+            max_flows,
+            ..Options::default()
+        }).unwrap();
 
         prop_assert!(summary.tcp_flows + summary.udp_flows <= max_flows as u64);
     }

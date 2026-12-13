@@ -59,24 +59,34 @@ These are against A3 and are true of the code today.
   or by a number of compression jumps (32 per name). A compression pointer must lead to before
   the labels being read, which makes a pointer loop impossible. A message that breaks these
   rules produces no event and is counted.
-- **Text from packets is escaped before it is written.** DNS names and SSH banners are cut to
-  255 bytes and written as printable ASCII: every other byte, the backslash and a dot inside a label become
-  `\xNN` (`crates/luminol-core/src/text.rs`). One event is always one line, and no name can
-  forge an escape or a label boundary. This protects the format of the log. It does not stop a
-  name from reading like an instruction; that is A2 and is addressed in v0.3.
+- **TCP reassembly for TLS is bounded.** A stream is followed only if it opens with a TLS hello.
+  Per direction luminol keeps at most one hello of 16 KiB, known to be too long from its
+  four-byte header and then not buffered at all, and at most 32 out-of-order segments or 16 KiB
+  of them. Over all connections it keeps at most 64 MiB; past that, a hello is reported as
+  incomplete with the reason `memory_cap`. Buffers are freed once the hellos are read. At most
+  two hellos are read per direction and each list in a ClientHello is cut at 64 entries. A
+  hello that starts always ends as an event, the hello or the reason it could not be read.
+  This is in `crates/luminol-parse/src/tls.rs`.
+- **Text from packets is escaped before it is written.** DNS names, TLS server names and SSH banners
+  are cut to 255 bytes and written as printable ASCII: every other byte, the backslash and a dot
+  inside a label become `\xNN` (`crates/luminol-core/src/text.rs`). One event is always one line,
+  and no name can forge an escape or a label boundary. This protects the format of the log. It does
+  not stop a name from reading like an instruction; that is A2 and is addressed in v0.3.
 - **Property tests on the parser.** They run with `cargo test`, locally and in CI.
-  `crates/luminol-parse/tests/summary.rs` holds seven: arbitrary bytes as a pcap or as a pcapng
-  file never panic; arbitrary bytes as Ethernet or cooked frames never panic and every frame is
-  counted; valid frames, and a valid pcapng file, with random bytes overwritten and the tail
-  cut off never panic; the flow cap is never exceeded. `crates/luminol-parse/src/dns.rs` holds
-  two: arbitrary bytes, and a valid response with bytes overwritten and the tail cut off, never
-  panic and give bounded, printable output. `crates/luminol-parse/tests/events.rs` holds two:
-  arbitrary payloads on port 53 are all counted and each event is one line of printable ASCII;
-  arbitrary TCP segments give exactly one event per tracked flow, and every segment is in a
-  tracked flow or counted as dropped.
-  `crates/luminol-core/src/text.rs` holds one: escaping is reversible and its output is
-  printable. Inputs are randomly generated, 256 cases per property per run (64 for those in
-  `events.rs`). They are not a proof and not coverage-guided.
+  `crates/luminol-parse/tests/summary.rs` holds seven: arbitrary bytes as a pcap or as a pcapng file
+  never panic; arbitrary bytes as Ethernet or cooked frames never panic and every frame is counted;
+  valid frames, and a valid pcapng file, with random bytes overwritten and the tail cut off never
+  panic; the flow cap is never exceeded. `crates/luminol-parse/src/dns.rs` holds two: arbitrary
+  bytes, and a valid response with bytes overwritten and the tail cut off, never panic and give
+  bounded, printable output. `crates/luminol-parse/tests/events.rs` holds two: arbitrary payloads on
+  port 53 are all counted and each event is one line of printable ASCII; arbitrary TCP segments give
+  exactly one event per tracked flow, and every segment is in a tracked flow or counted as dropped.
+  `crates/luminol-parse/tests/tls.rs` holds three: a ClientHello reads the same however its bytes
+  are cut into TLS records and TCP segments, reordered and repeated; arbitrary streams never panic
+  and every TLS event is counted; a valid handshake with bytes overwritten never panics.
+  `crates/luminol-core/src/text.rs` holds one: escaping is reversible and its output is printable.
+  Inputs are randomly generated, 256 cases per property per run (64 for those in `events.rs` and
+  `tls.rs`). They are not a proof and not coverage-guided.
 
 ## Planned defences
 
@@ -110,12 +120,12 @@ document, before the matching milestone is called done.
 - **A full flow table hides new flows.** The flow table is capped (`--max-flows`, 1,000,000 by
   default) and never evicts. Once it is full, packets of flows it does not hold are counted in
   `flow_packets_dropped` and take no part in flow counts; that counter is packets, not flows,
-  because telling the dropped flows apart would need the memory the cap protects. A crafted
-  capture with more flows than the cap therefore makes later flows invisible, and the summary
-  says so. A tracked TCP flow holds its addresses, counters, flags and at most one
-  escaped SSH banner (up to 1,020 characters); memory used per tracked flow has not been
-  measured yet. The other state is bounded:
-  one record buffer of at most 327,680 bytes and one counter per protocol luminol decodes.
+  because telling the dropped flows apart would need the memory the cap protects. A crafted capture
+  with more flows than the cap therefore makes later flows invisible, and the summary says so. A
+  tracked TCP flow holds its addresses, counters, flags, at most one escaped SSH banner (up to 1,020
+  characters) and, while it may still carry a TLS hello, the reassembly state described above;
+  memory used per tracked flow has not been measured yet. The other state is bounded: one record
+  buffer of at most 327,680 bytes and one counter per protocol luminol decodes.
 - **Record length is capped, and an oversized record ends the read.** luminol frames records
   itself and buffers one at a time: a packet record may hold at most 262,144 bytes (libpcap's
   maximum snapshot length) and a pcapng block that luminol parses at most 327,680 bytes. Blocks
@@ -126,16 +136,27 @@ document, before the matching milestone is called done.
 - **A flood of DNS messages is a flood of events.** Each DNS message becomes one event of
   bounded size, and nothing limits how many a capture may hold. TCP flow events are bounded by
   the flow table.
+- **The first copy of a byte wins.** When two segments carry different bytes for the same
+  sequence numbers, luminol keeps the ones it read first and does not notice the conflict. The
+  receiving host may keep the others. An attacker who controls the traffic can use this to show
+  luminol a different hello from the one the server acts on.
+- **TLS coverage stops at TCP.** QUIC and HTTP/3, DTLS and STARTTLS are not read, and with
+  Encrypted Client Hello only the outer hello is. A readiness map built on these events says
+  nothing about connections luminol did not read, and must say so.
+- **A full flow table costs TLS events too.** A hello in a flow that is not tracked is reported
+  as `tls_incomplete` with the reason `flow_dropped`, once per segment that starts a hello, and
+  its content is not read.
 - **Flow tracking trusts the segments it sees.** Sequence numbers are not checked and flows
   never time out, so a forged segment (a RST from a third party, for example) changes what a
   `tcp_flow` event reports, and two connections that reuse an address and port pair are
   reported as one.
 - **Dependencies are trusted.** The lints above cover luminol's own crates. `pcap-file` and
   `etherparse` do the byte-level decoding and are not covered by them; neither are `serde`,
-  `serde_json` and `time`, which write the events and contain `unsafe` code of their own. In `pcap-file` 3.0.0 the
-  only `unsafe` code is in its buffered readers, which luminol does not call: it frames records
-  itself and uses the crate's header and block parsers. A panic or memory-safety bug in a dependency is in scope for a report but is not
-  prevented by anything luminol does today, beyond what the property tests happen to reach.
+  `serde_json` and `time`, which write the events and contain `unsafe` code of their own. In
+  `pcap-file` 3.0.0 the only `unsafe` code is in its buffered readers, which luminol does not call:
+  it frames records itself and uses the crate's header and block parsers. A panic or memory-safety
+  bug in a dependency is in scope for a report but is not prevented by anything luminol does today,
+  beyond what the property tests happen to reach.
 - **No time limit.** Reading is a single pass over the file and no input is known to make it
   loop, but nothing enforces an upper bound on run time.
 

@@ -121,6 +121,9 @@ pub struct TlsClientHello {
     pub supported_groups: Vec<Group>,
     /// Groups the client sent a key share for.
     pub key_share_groups: Vec<Group>,
+    /// One of the three lists above was longer than luminol reports and holds only its start.
+    #[serde(skip_serializing_if = "is_false")]
+    pub lists_truncated: bool,
     /// TCP segments the hello was spread over.
     pub segments: u32,
 }
@@ -151,8 +154,8 @@ pub struct TlsIncomplete {
     pub bytes_buffered: u32,
 }
 
-/// Which hello a stream was carrying. The client is the side that opened the connection, or
-/// the side seen first when the capture starts after the connection did.
+/// Which hello a stream was carrying, going by the type of the message that was cut:
+/// `client_to_server` for a ClientHello, `server_to_client` for a ServerHello.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HelloDirection {
@@ -167,12 +170,15 @@ pub enum IncompleteReason {
     Gap,
     /// The hello is longer than luminol agrees to buffer.
     CapExceeded,
-    /// The capture stops before the end of the hello.
+    /// The capture holds no more bytes of the hello: it stops there, or the connection was
+    /// closed first.
     CaptureEnded,
     /// The flow table was full, so the stream was not followed.
     FlowDropped,
     /// The bytes were all there and are not a well-formed hello.
     ParseError,
+    /// The memory luminol allows for reassembly, over all connections, was in use.
+    MemoryCap,
 }
 
 /// One TCP connection, reported when the capture ends. The record's `ts` is its first packet,
@@ -322,6 +328,7 @@ mod tests {
                 Group::from_id(29),
             ],
             key_share_groups: vec![Group::from_id(4588)],
+            lists_truncated: false,
             segments: 2,
         }
     }
@@ -465,6 +472,7 @@ mod tests {
             IncompleteReason::CaptureEnded,
             IncompleteReason::FlowDropped,
             IncompleteReason::ParseError,
+            IncompleteReason::MemoryCap,
         ]
         .iter()
         .map(|reason| serde_json::to_string(reason).unwrap())
@@ -477,7 +485,8 @@ mod tests {
                 r#""cap_exceeded""#,
                 r#""capture_ended""#,
                 r#""flow_dropped""#,
-                r#""parse_error""#
+                r#""parse_error""#,
+                r#""memory_cap""#
             ]
         );
     }
