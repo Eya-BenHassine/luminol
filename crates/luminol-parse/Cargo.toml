@@ -14,6 +14,7 @@ workspace = true
 
 [dependencies]
 etherparse.workspace = true
+luminol-core.workspace = true
 pcap-file.workspace = true
 thiserror.workspace = true
 

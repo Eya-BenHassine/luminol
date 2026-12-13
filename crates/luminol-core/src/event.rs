@@ -74,7 +74,8 @@ pub struct Dns {
     pub opcode: u8,
     pub rcode: u8,
     /// Entries the header announces in the question and answer sections. `questions` and
-    /// `answers` hold fewer when luminol's own limit on entries per message cut them.
+    /// `answers` hold fewer when luminol's limit on entries per message cut them, and
+    /// `answers` also when the capture holds only the start of the message.
     pub qdcount: u16,
     pub ancount: u16,
     pub questions: Vec<DnsQuestion>,

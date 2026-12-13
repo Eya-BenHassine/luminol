@@ -4,11 +4,14 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::net::IpAddr;
 use std::path::Path;
+use std::time::Duration;
 
 use etherparse::{LaxLinkExtSlice, LaxNetSlice, TransportSlice};
+use luminol_core::{Endpoints, Event, Record, Timestamp};
 use pcap_file::DataLink;
 
 use crate::capture::{End, Item, OversizedRecord, read_capture};
+use crate::dns;
 use crate::error::ParseError;
 use crate::link::{self, Frame};
 
@@ -96,6 +99,15 @@ pub struct PcapSummary {
     /// This counts packets, not flows: telling the dropped flows apart would need the very
     /// memory the cap protects. When it is not zero, the flow counts are a lower bound.
     pub flow_packets_dropped: u64,
+    /// Packets with no usable capture time: pcapng simple packet blocks, which carry none, and
+    /// times past the year 9999. Their events have a null `ts` and are left out of every rule
+    /// that counts inside a time window.
+    pub untimed_packets: u64,
+    /// DNS messages reported as events.
+    pub dns_events: u64,
+    /// UDP payloads to or from port 53 that do not parse as a DNS message. They are counted
+    /// here and produce no event.
+    pub dns_unparsed: u64,
     /// Well-framed pcapng blocks that carry no packet luminol reads: name resolution, interface
     /// statistics, custom blocks and block types it does not know.
     pub blocks_skipped: u64,
@@ -151,24 +163,7 @@ pub fn summarise<R: Read>(reader: R) -> Result<PcapSummary, ParseError> {
 ///
 /// See [`summarise`].
 pub fn summarise_with<R: Read>(reader: R, options: &Options) -> Result<PcapSummary, ParseError> {
-    let mut summary = PcapSummary::default();
-    let mut flows = HashSet::new();
-
-    let end = read_capture(reader, |item| match item {
-        Item::Packet { link, data } => summary.record(link, data, &mut flows, options.max_flows),
-        Item::MalformedPacket => {
-            summary.packets += 1;
-            summary.malformed += 1;
-        }
-        Item::SkippedBlock => summary.blocks_skipped += 1,
-    })?;
-    match end {
-        End::Complete => {}
-        End::Truncated => summary.truncated = true,
-        End::Oversized(record) => summary.oversized = Some(record),
-    }
-
-    Ok(summary)
+    analyse(reader, options, |_| {})
 }
 
 /// Opens `path` and summarises it with [`summarise`].
@@ -180,14 +175,111 @@ pub fn summarise_file(path: &Path, options: &Options) -> Result<PcapSummary, Par
     summarise_with(BufReader::new(File::open(path)?), options)
 }
 
+/// Reads a capture like [`summarise_with`] and also hands every event found in it to `sink`,
+/// in order of sequence number.
+///
+/// # Errors
+///
+/// See [`summarise`].
+pub fn analyse<R: Read>(
+    reader: R,
+    options: &Options,
+    sink: impl FnMut(&Record),
+) -> Result<PcapSummary, ParseError> {
+    let mut analyser = Analyser {
+        summary: PcapSummary::default(),
+        flows: HashSet::new(),
+        max_flows: options.max_flows,
+        next_seq: 0,
+        sink,
+    };
+
+    let end = read_capture(reader, |item| match item {
+        Item::Packet {
+            link,
+            iface,
+            ts,
+            data,
+        } => analyser.packet(link, iface, ts, data),
+        Item::MalformedPacket => {
+            analyser.summary.packets += 1;
+            analyser.summary.malformed += 1;
+        }
+        Item::SkippedBlock => analyser.summary.blocks_skipped += 1,
+    })?;
+
+    let mut summary = analyser.summary;
+    match end {
+        End::Complete => {}
+        End::Truncated => summary.truncated = true,
+        End::Oversized(record) => summary.oversized = Some(record),
+    }
+    Ok(summary)
+}
+
+/// Opens `path` and analyses it with [`analyse`].
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be opened, or for any reason [`summarise`] would.
+pub fn analyse_file(
+    path: &Path,
+    options: &Options,
+    sink: impl FnMut(&Record),
+) -> Result<PcapSummary, ParseError> {
+    analyse(BufReader::new(File::open(path)?), options, sink)
+}
+
+/// The port DNS servers listen on. A UDP payload is read as DNS only when one end uses it;
+/// multicast DNS and LLMNR, on other ports, are not read.
+const DNS_PORT: u16 = 53;
+
+struct Analyser<S> {
+    summary: PcapSummary,
+    flows: HashSet<FlowKey>,
+    max_flows: usize,
+    next_seq: u64,
+    sink: S,
+}
+
+impl<S: FnMut(&Record)> Analyser<S> {
+    fn emit(&mut self, ts: Option<Timestamp>, event: Event) {
+        let record = Record::new(self.next_seq, ts, event);
+        self.next_seq += 1;
+        (self.sink)(&record);
+    }
+
+    fn packet(&mut self, link: DataLink, iface: u32, ts: Option<Duration>, frame: &[u8]) {
+        let ts = ts.and_then(Timestamp::from_unix);
+        if ts.is_none() {
+            self.summary.untimed_packets += 1;
+        }
+
+        if let Some((endpoints, message)) =
+            self.summary
+                .record(link, frame, &mut self.flows, self.max_flows, iface)
+        {
+            match dns::parse(endpoints, message) {
+                Some(dns) => {
+                    self.summary.dns_events += 1;
+                    self.emit(ts, Event::Dns(dns));
+                }
+                None => self.summary.dns_unparsed += 1,
+            }
+        }
+    }
+}
+
 impl PcapSummary {
-    fn record(
+    /// Counts one packet, and returns its payload when it is a UDP datagram to read as DNS.
+    fn record<'a>(
         &mut self,
         link: DataLink,
-        frame: &[u8],
+        frame: &'a [u8],
         flows: &mut HashSet<FlowKey>,
         max_flows: usize,
-    ) {
+        iface: u32,
+    ) -> Option<(Endpoints, &'a [u8])> {
         self.packets += 1;
 
         // pcapng interfaces each have their own link type, so this is decided per packet.
@@ -196,15 +288,15 @@ impl PcapSummary {
             Frame::Opaque { link } => {
                 *self.protocols.entry(link).or_insert(0) += 1;
                 self.unsupported += 1;
-                return;
+                return None;
             }
             Frame::Cut => {
                 self.malformed += 1;
-                return;
+                return None;
             }
             Frame::UnsupportedLink => {
                 self.unsupported += 1;
-                return;
+                return None;
             }
         };
         if packet.stop_err.is_some() {
@@ -260,6 +352,7 @@ impl PcapSummary {
             None => None,
         };
 
+        let mut dns_message = None;
         let ports = match &packet.transport {
             Some(TransportSlice::Tcp(tcp)) => {
                 seen(Protocol::Tcp);
@@ -267,6 +360,9 @@ impl PcapSummary {
             }
             Some(TransportSlice::Udp(udp)) => {
                 seen(Protocol::Udp);
+                if udp.source_port() == DNS_PORT || udp.destination_port() == DNS_PORT {
+                    dns_message = Some(udp.payload());
+                }
                 Some((Transport::Udp, udp.source_port(), udp.destination_port()))
             }
             Some(TransportSlice::Icmpv4(_)) => {
@@ -284,8 +380,11 @@ impl PcapSummary {
             None => None,
         };
 
-        if let (Some((source, destination)), Some((transport, source_port, destination_port))) =
+        let (Some((source, destination)), Some((transport, source_port, destination_port))) =
             (addresses, ports)
+        else {
+            return None;
+        };
         {
             let key = FlowKey::new(
                 transport,
@@ -304,6 +403,20 @@ impl PcapSummary {
                 self.flow_packets_dropped += 1;
             }
         }
+
+        // A DNS message is read on its own, so it is reported even when the flow table is full.
+        dns_message.map(|message| {
+            (
+                Endpoints {
+                    iface,
+                    src: source,
+                    sport: source_port,
+                    dst: destination,
+                    dport: destination_port,
+                },
+                message,
+            )
+        })
     }
 }
 

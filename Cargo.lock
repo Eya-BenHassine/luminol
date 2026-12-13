@@ -252,6 +252,7 @@ name = "luminol-parse"
 version = "0.1.0"
 dependencies = [
  "etherparse",
+ "luminol-core",
  "pcap-file",
  "proptest",
  "thiserror",

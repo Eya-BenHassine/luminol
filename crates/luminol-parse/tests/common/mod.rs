@@ -4,6 +4,9 @@
 //! traffic ever lands in the repository. Addresses come from the documentation ranges
 //! (RFC 5737 and RFC 3849) and MAC addresses are locally administered.
 
+// Each test binary includes this module and uses a different part of it.
+#![allow(dead_code)]
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -22,9 +25,9 @@ const CLIENT_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x01];
 const SERVER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x02];
 const BROADCAST_MAC: [u8; 6] = [0xff; 6];
 
-const CLIENT_V4: [u8; 4] = [192, 0, 2, 10];
-const SERVER_V4: [u8; 4] = [192, 0, 2, 20];
-const RESOLVER_V4: [u8; 4] = [192, 0, 2, 53];
+pub const CLIENT_V4: [u8; 4] = [192, 0, 2, 10];
+pub const SERVER_V4: [u8; 4] = [192, 0, 2, 20];
+pub const RESOLVER_V4: [u8; 4] = [192, 0, 2, 53];
 
 const CLIENT_V6: [u8; 16] = [
     0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
@@ -86,10 +89,8 @@ pub fn pcap(datalink: DataLink, frames: &[Vec<u8>]) -> Vec<u8> {
     writer.into_inner()
 }
 
-/// One TCP three-way handshake and one DNS query with its answer: 5 packets, 1 TCP flow,
-/// 1 UDP flow.
-pub fn tcp_handshake_and_dns_frames() -> Vec<Vec<u8>> {
-    let dns_question = [
+fn dns_question() -> Vec<u8> {
+    [
         &[7][..],
         b"example",
         &[3],
@@ -98,12 +99,34 @@ pub fn tcp_handshake_and_dns_frames() -> Vec<Vec<u8>> {
         &[0, 1], // type A
         &[0, 1], // class IN
     ]
-    .concat();
-    let dns_query = [
+    .concat()
+}
+
+/// A query for the A record of example.com.
+pub fn dns_query() -> Vec<u8> {
+    [
         &[0x1a, 0x2b, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0][..],
-        &dns_question,
+        &dns_question(),
     ]
-    .concat();
+    .concat()
+}
+
+/// A UDP datagram from the client to the resolver, in an Ethernet frame.
+pub fn udp_frame(source_port: u16, destination_port: u16, payload: &[u8]) -> Vec<u8> {
+    build(|out| {
+        PacketBuilder::ethernet2(CLIENT_MAC, SERVER_MAC)
+            .ipv4(CLIENT_V4, RESOLVER_V4, 64)
+            .udp(source_port, destination_port)
+            .write(out, payload)
+            .unwrap();
+    })
+}
+
+/// One TCP three-way handshake and one DNS query with its answer: 5 packets, 1 TCP flow,
+/// 1 UDP flow.
+pub fn tcp_handshake_and_dns_frames() -> Vec<Vec<u8>> {
+    let dns_question = dns_question();
+    let dns_query = dns_query();
     let dns_response = [
         &[0x1a, 0x2b, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0][..],
         &dns_question,

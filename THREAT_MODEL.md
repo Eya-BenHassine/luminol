@@ -54,11 +54,27 @@ These are against A3 and are true of the code today.
   more bytes than luminol reads is reported separately, with its offset. A file that is
   neither a pcap nor a pcapng capture returns a typed error. This is in
   `crates/luminol-parse/src/capture.rs` and `summary.rs`.
-- **Property tests on the parser.** `crates/luminol-parse/tests/summary.rs` runs five properties
-  with `cargo test`, locally and in CI: arbitrary bytes as a pcap or as a pcapng file never
-  panic; arbitrary bytes as frames never panic and every frame is counted; valid frames, and a
-  valid pcapng file, with random bytes overwritten and the tail cut off never panic. These are property tests with randomly
-  generated inputs, 256 cases per property per run. They are not a proof and not coverage-guided.
+- **The DNS parser is bounded.** Every loop in `crates/luminol-parse/src/dns.rs` is limited by
+  the length of the message, by a number of entries (4 questions and 32 answers are reported)
+  or by a number of compression jumps (32 per name). A compression pointer must lead to before
+  the labels being read, which makes a pointer loop impossible. A message that breaks these
+  rules produces no event and is counted.
+- **Text from packets is escaped before it is written.** DNS names are cut to 255 bytes and
+  written as printable ASCII: every other byte, the backslash and a dot inside a label become
+  `\xNN` (`crates/luminol-core/src/text.rs`). One event is always one line, and no name can
+  forge an escape or a label boundary. This protects the format of the log. It does not stop a
+  name from reading like an instruction; that is A2 and is addressed in v0.3.
+- **Property tests on the parser.** They run with `cargo test`, locally and in CI.
+  `crates/luminol-parse/tests/summary.rs` holds seven: arbitrary bytes as a pcap or as a pcapng
+  file never panic; arbitrary bytes as Ethernet or cooked frames never panic and every frame is
+  counted; valid frames, and a valid pcapng file, with random bytes overwritten and the tail
+  cut off never panic; the flow cap is never exceeded. `crates/luminol-parse/src/dns.rs` holds
+  two: arbitrary bytes, and a valid response with bytes overwritten and the tail cut off, never
+  panic and give bounded, printable output. `crates/luminol-parse/tests/events.rs` holds one:
+  arbitrary payloads on port 53 are all counted and each event is one line of printable ASCII.
+  `crates/luminol-core/src/text.rs` holds one: escaping is reversible and its output is
+  printable. Inputs are randomly generated, 256 cases per property per run (64 for the one in
+  `events.rs`). They are not a proof and not coverage-guided.
 
 ## Planned defences
 
@@ -103,8 +119,11 @@ document, before the matching milestone is called done.
   with its offset, its claimed length and the number of bytes left unread, and reading stops
   there: the length may be corrupt, so the next record cannot be located reliably. An attacker
   who can insert such a record hides everything after it from luminol, though not silently.
+- **A flood of DNS messages is a flood of events.** Each DNS message becomes one event of
+  bounded size, and nothing limits how many a capture may hold.
 - **Dependencies are trusted.** The lints above cover luminol's own crates. `pcap-file` and
-  `etherparse` do the byte-level decoding and are not covered by them. In `pcap-file` 3.0.0 the
+  `etherparse` do the byte-level decoding and are not covered by them; neither are `serde`,
+  `serde_json` and `time`, which write the events and contain `unsafe` code of their own. In `pcap-file` 3.0.0 the
   only `unsafe` code is in its buffered readers, which luminol does not call: it frames records
   itself and uses the crate's header and block parsers. A panic or memory-safety bug in a dependency is in scope for a report but is not
   prevented by anything luminol does today, beyond what the property tests happen to reach.

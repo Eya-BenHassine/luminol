@@ -5,8 +5,9 @@
 //! more than [`MAX_BLOCK_LEN`] bytes. `pcap-file` then parses the content of each block.
 
 use std::io::{self, Read};
+use std::time::Duration;
 
-use pcap_file::pcap::PcapHeader;
+use pcap_file::pcap::{PcapHeader, PcapTsResolution};
 use pcap_file::pcapng::blocks::{
     ENHANCED_PACKET_BLOCK, INTERFACE_DESCRIPTION_BLOCK, SECTION_HEADER_BLOCK, SIMPLE_PACKET_BLOCK,
 };
@@ -34,6 +35,10 @@ const BYTE_ORDER_MAGIC: [u8; 4] = [0x1a, 0x2b, 0x3c, 0x4d];
 pub(crate) enum Item<'a> {
     Packet {
         link: DataLink,
+        /// The pcapng interface the packet was captured on; zero in a classic pcap.
+        iface: u32,
+        /// Time since the Unix epoch. A pcapng simple packet block carries none.
+        ts: Option<Duration>,
         data: &'a [u8],
     },
     /// A packet whose record or block fields are invalid, for example an unknown interface.
@@ -173,12 +178,19 @@ fn read_pcap<R: Read>(
             16 => {}
             _ => return Ok(End::Truncated),
         }
-        let (Some(captured_len), Some(original_len)) = (
+        let (Some(seconds), Some(fraction), Some(captured_len), Some(original_len)) = (
+            u32_at(&record_header, 0, header.endianness),
+            u32_at(&record_header, 4, header.endianness),
             u32_at(&record_header, 8, header.endianness),
             u32_at(&record_header, 12, header.endianness),
         ) else {
             return Ok(End::Truncated);
         };
+        let ts = Duration::from_secs(u64::from(seconds))
+            + match header.ts_resolution {
+                PcapTsResolution::MicroSecond => Duration::from_micros(u64::from(fraction)),
+                PcapTsResolution::NanoSecond => Duration::from_nanos(u64::from(fraction)),
+            };
 
         if captured_len > MAX_RECORD_LEN {
             return Ok(source.oversized(record_offset, u64::from(captured_len))?);
@@ -192,7 +204,12 @@ fn read_pcap<R: Read>(
         if original_len < captured_len {
             sink(Item::MalformedPacket);
         } else {
-            sink(Item::Packet { link, data: &data });
+            sink(Item::Packet {
+                link,
+                iface: 0,
+                ts: Some(ts),
+                data: &data,
+            });
         }
     }
 }
@@ -329,12 +346,16 @@ fn read_pcapng<R: Read>(
                             (Ok(Block::EnhancedPacket(packet)), Some(link)) => {
                                 sink(Item::Packet {
                                     link,
+                                    iface: packet.interface_id,
+                                    ts: Some(packet.timestamp),
                                     data: &packet.data,
                                 });
                             }
                             (Ok(Block::SimplePacket(packet)), Some(link)) => {
                                 sink(Item::Packet {
                                     link,
+                                    iface: 0,
+                                    ts: None,
                                     data: &packet.data,
                                 });
                             }
