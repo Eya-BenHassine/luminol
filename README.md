@@ -332,6 +332,9 @@ What does not work yet:
   public one.
 - The limits on reassembly (16 KiB per hello, 64 MiB in all) are fixed; there is no flag for
   them yet.
+- The rules engine keeps every event in memory until the capture ends, so its memory grows with
+  the number of events and is not bounded by the flow or reassembly caps. It is not measured
+  yet; streaming the detectors in a later milestone will fix it.
 
 ## Milestones
 

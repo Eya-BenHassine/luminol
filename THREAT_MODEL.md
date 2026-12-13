@@ -178,6 +178,12 @@ document, before the matching milestone is called done.
   alerts are attacker-chosen text, escaped as in events. The readiness report believes the
   hellos it reads: whoever controls the traffic can make a server look ready or not. Rule files
   are trusted configuration: whoever can change them can turn rules off.
+- **Rules keep every event in memory.** The rules engine holds every event until the capture
+  ends and only then evaluates the rules, so its memory grows with the number of events in the
+  capture. The flow table cap and the reassembly caps do not bound it: a capture with many DNS
+  messages, for example, makes it grow without limit. How much memory this takes has not been
+  measured yet. Streaming the detectors, so that they evaluate events as they arrive, is planned
+  for a later milestone and will remove this limit.
 - **Flow tracking trusts the segments it sees.** Sequence numbers are not checked and flows
   never time out, so a forged segment (a RST from a third party, for example) changes what a
   `tcp_flow` event reports, and two connections that reuse an address and port pair are
