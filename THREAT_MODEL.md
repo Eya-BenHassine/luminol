@@ -1,8 +1,9 @@
 # Threat model
 
 It states what luminol intends to protect and against whom, so that later milestones can be
-checked against it. The parser and rule defences against A3 exist as of v0.1; everything for A1
-and A2 is planned.
+checked against it. The parser and rule defences against A3 exist as of v0.1. Against A1, the
+hash chain, the checkpoint and the verifier exist as of v0.2 part 1; the signatures (part 2) and
+everything for A2 are planned.
 
 ## Asset
 
@@ -33,9 +34,9 @@ The attacker controls the bytes of a capture luminol reads: a pcap from an untru
 traffic shaped to produce odd frames. Their goal is to make luminol crash, hang, or exhaust
 memory, so that events are lost or the analyst stops trusting the tool.
 
-## Implemented defences (v0.1)
+## Implemented defences
 
-These are against A3 and are true of the code today.
+These are true of the code today. All but the two store items are against A3.
 
 - **Unsafe code is forbidden in every luminol crate.** `unsafe_code = "forbid"` is set in
   `[workspace.lints.rust]` in the root `Cargo.toml`, and every crate inherits it with
@@ -104,17 +105,43 @@ These are against A3 and are true of the code today.
   fails, so it does measure what it claims. It covers inputs of the sizes it generates, a few
   KiB; it says nothing about the memory a large capture with many flows takes.
 
+- **The store is a hash chain, pinned by a checkpoint kept off the host (A1).** Each record's
+  `prev` is the SHA-256 of a fixed prefix, the store's random id and the exact bytes of the
+  record before it, so editing, deleting, inserting or reordering a record, or moving one in
+  from another store, breaks the chain. Batch records link to each other and are rebuilt byte
+  for byte by the verifier. `luminol store` prints a checkpoint (store id, last seq, its hash);
+  `luminol verify --checkpoint` reports a store that is another one, shorter, or different at
+  that seq. On its own the chain proves nothing against A1, who can rebuild it; the checkpoint
+  is what A1 cannot rebuild, as long as A1 cannot reach it. This is in
+  `crates/luminol-store/`.
+- **The verifier is hardened like the parser (A1 and A3).** The store's files are attacker
+  input. The verifier reads one line at a time, at most 1 MiB each, keeps no state that grows
+  with the store and stops at the first problem, reporting its seq and a stable reason code. It
+  is under the same lints as the parser. `crates/luminol-store/tests/tamper.rs` holds one test
+  per kind of change, each pinned to its reason and seq, and four properties: flipping or
+  deleting any single byte of a store is always detected, and arbitrary or damaged segment files
+  never panic. With the `prev` check disabled the flip property fails at once.
+  `crates/luminol-store/tests/allocation.rs` checks that the peak memory of a verification stays
+  under 256 KiB for stores of 10 and 20,000 events (measured: about 66 KiB, the read buffer)
+  and under 2.25 MiB for 64 hostile segment files, among them lines up to 3 MiB. Both limits
+  fail when lowered.
+
 ## Planned defences
 
-### v0.2: tamper-evident store (against A1)
+### v0.2 part 2: signed batches (against A1)
 
-- Each event is chained to the previous one by hash, so editing, deleting, or reordering an event
-  breaks every later link.
-- Each batch is signed with a hybrid signature, ECDSA (secp256k1, SHA-256) and ML-DSA-65. A forger
-  has to break both schemes. `luminol verify` will accept a batch only if both signatures are
-  valid, so stripping one of them does not help.
-- `luminol verify` checks the chain and the signatures offline, without trusting the host that
-  produced the log.
+- Each batch line is signed with hybridsig v1: ECDSA (secp256k1, SHA-256, RFC 6979, low-S)
+  and ML-DSA-65, both over the same payload, which binds both public keys and a context string.
+  A forger has to break both schemes. `luminol verify` will accept a batch only if both legs are
+  valid, so stripping one does not help. Signatures go in separate files, so the chain format
+  does not change.
+- The Rust implementation must reproduce hybridsig's committed test vectors byte for byte. It
+  will be pinned only to a hybridsig commit that is public and tagged.
+- The signing seed is kept outside the repository, encrypted with a key derived from a
+  passphrase (Argon2id, XChaCha20-Poly1305).
+- Dependencies, stated as their own documentation states them: the `ml-dsa` crate says it has
+  never been independently audited. The NCC Group audit of `k256` covered an older release, not
+  the 0.14 series luminol would use.
 
 Tamper-evident means detection, not prevention: an attacker with root can still destroy the log.
 The claim is that they cannot alter it unnoticed.
@@ -204,12 +231,23 @@ document, before the matching milestone is called done.
 
 ### Store (A1)
 
-- **Stolen signing key.** If A1 can use the signing key (for example because it sits unlocked on
-  the compromised host), they can rewrite the log and sign it again. Where the key lives and when
-  it is unlocked is a v0.2 design decision.
-- **Truncation and total deletion.** A hash chain alone does not reveal that the newest events were
-  cut off, or that the whole log was replaced by a shorter valid one. Detecting this needs the
-  latest signed state to be kept somewhere the attacker cannot reach.
+- **Without a checkpoint, a rebuilt chain verifies.** Every hash can be recomputed by whoever can
+  write the store, so a store changed and rebuilt, cut short with a new final batch, or replaced
+  outright passes `luminol verify` unless a checkpoint is given. Until part 2, the store alone
+  catches only accidental damage and changes that do not rebuild the chain.
+- **Nothing after the checkpoint is pinned.** A checkpoint pins the record it names and everything
+  before it. Records after it can be rewritten, cut off or added by A1 unnoticed. In v0.2 a store
+  is written once and its checkpoint names its last record; a store that grows (live capture)
+  will need checkpoints taken as it grows.
+- **The checkpoint must really be away from the host.** A copy that A1 can change protects
+  nothing: A1 rebuilds the store and writes a matching checkpoint.
+- **Deletion.** Nothing stops A1 from deleting the store. Verify reports it missing; nothing
+  restores it.
+- **The header is the host's word.** `source_sha256` identifies the capture the store was written
+  from but does not prove the capture genuine, and `created` comes from the host's clock.
+- **SHA-256.** The chain assumes SHA-256 resists collisions and second preimages.
+- **Stolen signing key (part 2).** If A1 can use the signing key (for example because it sits
+  unlocked on the compromised host), they can rewrite the log and sign it again.
 - **Events never recorded.** luminol cannot attest to traffic it did not see, or to events dropped
   before they reached the store.
 

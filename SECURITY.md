@@ -27,9 +27,10 @@ luminol is pre-1.0. Only the latest commit on `main` is supported.
 luminol parses untrusted input and makes integrity claims, so the following are in scope:
 
 - a crafted capture file that makes the parser crash, hang, or use unbounded memory,
-- once the tamper-evident store exists (v0.2): any way to edit, delete, or reorder stored events
-  that `luminol verify` fails to detect, within the limits stated in
-  [THREAT_MODEL.md](THREAT_MODEL.md),
+- any way to edit, delete, or reorder stored events that `luminol verify` fails to detect,
+  within the limits stated in [THREAT_MODEL.md](THREAT_MODEL.md) (until signatures exist, a
+  chain rebuilt without a checkpoint is one of those limits), and any store file that makes the
+  verifier crash, hang, or use unbounded memory,
 - once the MCP server exists (v0.3): any way for log content to be returned as anything other than
   marked, untrusted data, or any way to write through the server.
 

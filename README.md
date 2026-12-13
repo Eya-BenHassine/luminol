@@ -7,22 +7,27 @@ reveal traces in network traffic and to make sure nobody can wipe them later.
 
 Pipeline: **capture → parse → detect → store (tamper-evident) → query (MCP)**.
 
-> **Status: v0.1, the offline pipeline, is done; the rest is planned.** luminol can read a
+> **Status: v0.1, the offline pipeline, is done; v0.2 is in progress.** luminol can read a
 > capture file, count its packets, protocols and flows, report the DNS messages, TCP connections
 > and TLS hellos in it as events, run three detection rules over them and report the post-quantum
-> readiness of each TLS server. The tamper-evident store and the MCP server do not exist yet.
-> Detection rate, false positives and throughput are not measured yet.
+> readiness of each TLS server. It can write those events to a hash-chained store and verify the
+> store against a checkpoint kept off the host. The store is not signed yet, so without that
+> checkpoint it only catches accidental damage and edits that do not rebuild the chain. The MCP
+> server does not exist yet. Detection rate, false positives and throughput are not measured yet.
 > See [What works today](#what-works-today) and [Milestones](#milestones).
 
 ## What it is designed to do
 
-The first and third are not built yet; the milestones say when each lands. The second exists
-as a per-server report (see [Post-quantum readiness](#post-quantum-readiness)).
+The first is half built: the hash chain, the checkpoint and the offline verifier exist (see
+[Store and verify](#store-and-verify)), the signatures do not. The second exists as a per-server
+report (see [Post-quantum readiness](#post-quantum-readiness)). The third is not built yet; the
+milestones say when each lands.
 
-1. **Tamper-evident storage.** Every event will be appended to a hash-chained log, and each batch
-   will be signed with a hybrid signature: ECDSA (secp256k1, SHA-256) together with ML-DSA-65. An
-   offline verifier will detect edited, deleted or reordered events; what it cannot detect, such
-   as a log cut short, is listed in [THREAT_MODEL.md](THREAT_MODEL.md). Attackers erase logs
+1. **Tamper-evident storage.** Every event is appended to a hash-chained log, and each batch will
+   be signed with a hybrid signature: ECDSA (secp256k1, SHA-256) together with ML-DSA-65. Until
+   the signatures exist, the chain is only tamper-evident against someone who cannot also change
+   the checkpoint you keep elsewhere. What the verifier cannot detect is listed in
+   [THREAT_MODEL.md](THREAT_MODEL.md). Attackers erase logs
    ([MITRE ATT&CK T1070](https://attack.mitre.org/techniques/T1070/)); the log should notice.
 2. **Post-quantum readiness map.** The TLS 1.3 ClientHello and ServerHello are readable without
    decrypting anything. luminol records which key exchange each connection negotiates and marks
@@ -307,6 +312,99 @@ $ cargo run -p luminol-cli -- events tests/fixtures/tls13_hrr_pq.pcap | tail -n 
 - `rules/pq_readiness/servers.pcap` holds one server per category; the report on it and on every
   TLS fixture is checked against snapshots.
 
+### Store and verify
+
+`luminol store` writes the lines `luminol events` prints, byte for byte, to a new directory as a
+hash chain, and prints a checkpoint: the store's id, the seq of its last record and that
+record's hash. `luminol verify` checks the store offline.
+
+**What this is, and what it is not yet.** It is a hash chain plus a checkpoint that you keep off
+the host. Without the checkpoint, verify only catches accidental damage and edits by someone who
+does not rebuild the chain: anyone who can write the store can recompute every hash, and the
+result verifies. With the checkpoint, everything up to the record it names is pinned. Signed
+batches, which make a rebuilt chain fail without the signing key, are part 2 of v0.2 and do not
+exist yet.
+
+```text
+$ cargo run -p luminol-cli -- store capture.pcap --out store --checkpoint-out checkpoint.json
+{"format":"luminol-checkpoint/1","store_id":"<random>","seq":<last seq>,"head":"<its hash>"}
+```
+
+Copy the checkpoint somewhere the host cannot write: another machine, removable media, paper.
+`tests/fixtures/store` was written with a fixed id and time, so verifying it gives the same
+output every time:
+
+```console
+$ cargo run -p luminol-cli -- verify tests/fixtures/store --checkpoint tests/fixtures/store.checkpoint.json
+ok: store 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a
+records:    5
+events:     3
+batches:    1
+segments:   1
+head:       seq 4 e31553a6344add934fd59b92736d2c8799a5f3ee6af9a3722a1bd0f4dcf3e7c5
+checkpoint: matched at seq 4
+```
+
+How the store is written:
+
+- A header, then one record per event, with the event's JSON line kept byte for byte as
+  `record`, a batch record after every 1024 events, and a final batch. Segment files hold up to
+  65,536 records, close only after a batch, and are named after their first seq
+  (`seg-00000000000000000000.jsonl`). Data is synced to disk at every batch.
+- Every line starts `{"seq":N,"prev":"<hash>","type":"…",`. `prev` is the SHA-256 of
+  `luminol-store/v1/record`, a zero byte, the store's random 16-byte id and the exact bytes of
+  the line before. Because the id is in every hash, a record cannot be moved from one store to
+  another.
+- A batch names its first and last event, their count, the hash of its last event and the hash
+  of the batch before it. Part 2 will sign exactly this line.
+- The header records the luminol version, the SHA-256 of the capture (which identifies the file
+  but does not prove it genuine) and the creation time by the host's clock. It records no path
+  and no host name.
+- `luminol store` makes a new store and refuses a directory that is not empty. It cannot add
+  to an existing store yet.
+
+How `luminol verify` reports:
+
+- Exit status 0 if the store verifies, 1 if it does not, 2 if it cannot be read (or the
+  checkpoint file is not a checkpoint). `--json` prints one object instead of text.
+- A store that fails is reported as `broken at seq N: <code>: <detail>`, with the segment file,
+  where N is the first record that is wrong or missing. The codes are stable:
+
+| Code | Meaning |
+|---|---|
+| `no-segments` | the directory holds no segment file |
+| `segment-name` | a segment is missing where the chain continues, or a file named like one is outside it |
+| `empty-segment` | a segment file holds no record |
+| `line-too-long` | a line is longer than 1 MiB |
+| `malformed-line` | a line is not UTF-8, does not start with the envelope, or its body is wrong for its type |
+| `missing-newline` | a segment ends inside a line |
+| `bad-header` | the first record is not a valid header, or a second header appears |
+| `unsupported-format` | the header names a format other than `luminol-store/1` |
+| `seq-mismatch` | a record does not carry the next seq |
+| `prev-mismatch` | a record's `prev` is not the hash of the record before it |
+| `batch-mismatch` | a batch does not describe the records before it, or one is missing |
+| `unbatched-events` | the store ends with events no batch covers |
+| `not-final` | the store ends without its final batch |
+| `data-after-final` | something follows the final batch |
+| `checkpoint-other-store` | the checkpoint names another store |
+| `shorter-than-checkpoint` | the store ends before the record the checkpoint names |
+| `checkpoint-mismatch` | the record the checkpoint names has another hash |
+
+- The verifier reads one line at a time, stops at the first problem and keeps no state that
+  grows with the store. `crates/luminol-store/tests/allocation.rs` checks that its peak memory
+  stays under 256 KiB for stores of 10 and 20,000 events, and under 2.25 MiB for hostile files.
+
+What the chain detects, and what it does not:
+
+- Without a checkpoint: an edited, deleted, inserted or reordered record, a store cut inside a
+  line or before its final batch, segments swapped, renamed, emptied or added, and records taken
+  from another store, unless whoever made the change also rebuilt the chain.
+- With a checkpoint, also: a store replaced by another, a store cut short even with a new final
+  batch, and any rebuilt chain, up to the seq the checkpoint names.
+- Never: changes after the checkpoint's seq by someone who rebuilds the chain, a store deleted
+  outright (verify reports it, nothing restores it), events luminol never recorded, and a
+  capture altered before it was stored.
+
 What does not work yet:
 
 - **Link types** other than Ethernet and Linux cooked capture (SLL and SLL2, as written by
@@ -332,6 +430,8 @@ What does not work yet:
   public one.
 - The limits on reassembly (16 KiB per hello, 64 MiB in all) are fixed; there is no flag for
   them yet.
+- The store is not signed yet (part 2 of v0.2), and `luminol store` cannot add to an existing
+  store.
 - The rules engine holds its state and every alert until the capture ends. The flow table bounds
   the state but not DNS alerts, so memory grows with the number of suspicious DNS questions. It
   is not measured yet; streaming the detectors in a later milestone will fix it.
@@ -341,7 +441,7 @@ What does not work yet:
 | Version | Scope | Status |
 |---|---|---|
 | v0.1 | Offline pipeline: pcap → events (DNS, TLS handshake metadata, TCP flags and flows) → four rules (port scan, SSH brute-force pattern, suspicious DNS, PQ-readiness report) → JSONL → CLI summary | done |
-| v0.2 | Tamper-evident store: hash chain, hybrid-signed batches, `luminol verify` | not started |
+| v0.2 | Tamper-evident store: hash chain, hybrid-signed batches, `luminol verify` | in progress: chain, batches, checkpoint and verify done; signatures pending |
 | v0.3 | MCP server with a log-poisoning test suite and a short write-up | not started |
 | v0.4 | Benchmarks on public datasets, committed in `bench/` | not started |
 | v0.5 | Opt-in live capture on Raspberry Pi 5 (Linux) | not started |
